@@ -288,6 +288,75 @@ pub fn families_caps(paths: &[PathBuf], caps: Caps) -> Vec<FamilyTargets> {
         .collect()
 }
 
+/// A folder dropped on the window can hold thousands of files and things the converter does not
+/// read. The walk takes the readable ones, skips dot-named entries, and remembers the folder each
+/// file came from so the output can mirror that folder under an output folder.
+#[derive(Clone, Debug, Default)]
+pub struct Collected {
+    /// The files to add, loose files first, then each dropped folder's walk in name order.
+    pub files: Vec<PathBuf>,
+    /// For a file found inside a dropped folder, the folder that was dropped.
+    pub roots: std::collections::HashMap<PathBuf, PathBuf>,
+    /// Dot-named files and folders that were left out.
+    pub hidden: usize,
+    /// Files the converter has no reader for.
+    pub unsupported: usize,
+    /// The walk reached [`MAX_FILES`] and stopped there.
+    pub truncated: bool,
+}
+
+/// The most files one drop takes; past this the walk stops and says so.
+pub const MAX_FILES: usize = 5000;
+/// How many folders deep a walk goes.
+const MAX_DEPTH: usize = 8;
+
+/// Expands what was dropped: loose files are kept whatever they are (an unsupported one shows as
+/// "nothing converts this file"), folders are walked for files the converter reads.
+pub fn collect(paths: &[PathBuf]) -> Collected {
+    let mut out = Collected::default();
+    // loose files first (in the order given), then each folder's walk
+    for path in paths {
+        if path.is_file() {
+            out.files.push(path.clone());
+        }
+    }
+    for path in paths {
+        if path.is_dir() {
+            walk(path, path, 0, &mut out);
+        }
+    }
+    out
+}
+
+fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Collected) {
+    let Ok(read) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<PathBuf> = read.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+    entries.sort();
+    for path in entries {
+        if out.files.len() >= MAX_FILES {
+            out.truncated = true;
+            return;
+        }
+        let dot_named = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.'));
+        if dot_named {
+            out.hidden += 1;
+            continue;
+        }
+        if path.is_dir() {
+            if depth < MAX_DEPTH {
+                walk(root, &path, depth + 1, out);
+            }
+        } else if path.is_file() {
+            if family_of(&path).is_some() {
+                out.roots.insert(path.clone(), root.to_path_buf());
+                out.files.push(path);
+            } else {
+                out.unsupported += 1;
+            }
+        }
+    }
+}
+
 /// Converts one file to one target with the usual options. The result is written beside the source
 /// and never replaces a file: a taken name gets ` (2)`, ` (3)` and so on.
 pub fn convert_file(source: &Path, target: Target) -> Result<Converted> {
@@ -551,6 +620,33 @@ mod tests {
         assert_eq!(fams[0].targets, targets_for(&paths(&["a.png", "b.jpg"])));
         // an unknown file is left out, not offered
         assert!(families_caps(&paths(&["archive.xyz"]), Caps::default()).is_empty());
+    }
+
+    #[test]
+    fn a_dropped_folder_is_walked_for_what_the_converter_reads_and_the_rest_is_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("photos");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(root.join(".hidden")).unwrap();
+        std::fs::write(root.join("a.png"), b"x").unwrap();
+        std::fs::write(root.join(".dot.png"), b"x").unwrap();
+        std::fs::write(root.join("sub").join("b.txt"), b"x").unwrap();
+        std::fs::write(root.join("sub").join("notes.xyz"), b"x").unwrap();
+        std::fs::write(root.join(".hidden").join("c.png"), b"x").unwrap();
+        let loose = dir.path().join("loose.png");
+        std::fs::write(&loose, b"x").unwrap();
+
+        let got = collect(&[root.clone(), loose.clone(), dir.path().join("missing.png")]);
+        assert_eq!(got.files, vec![loose.clone(), root.join("a.png"), root.join("sub").join("b.txt")]);
+        assert_eq!(got.roots.get(&root.join("a.png")), Some(&root), "each walked file remembers the folder that was dropped");
+        assert_eq!(got.roots.get(&root.join("sub").join("b.txt")), Some(&root));
+        assert!(!got.roots.contains_key(&loose), "a loose file has no root to mirror");
+        assert_eq!(got.hidden, 2, ".dot.png and the .hidden folder");
+        assert_eq!(got.unsupported, 1, "notes.xyz");
+        assert!(!got.truncated);
+
+        // a folder that is not there adds nothing and is not an error
+        assert!(collect(&[dir.path().join("gone")]).files.is_empty());
     }
 
     #[test]

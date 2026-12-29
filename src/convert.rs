@@ -17,6 +17,8 @@ use rc_core::{Converted, Options, Target};
 use rf_convert::video::{VideoJob, VideoTarget};
 use rf_convert::{AudioFormat, VideoOptions};
 
+use crate::place::{self, Overwrite, Place};
+
 /// What this Windows PC can do beyond the pure core: the video encoders Media Foundation reports,
 /// and Windows' AAC encoder for M4A.
 pub fn caps() -> rc_core::Caps {
@@ -30,14 +32,10 @@ pub fn targets_for(paths: &[PathBuf]) -> Vec<Target> {
 
 /// Converts one file to one target, on the right layer: pictures, M4A and video through Windows'
 /// codecs and encoders, everything else through the pure core.
-pub fn convert(source: &Path, target: Target, options: &Options) -> Result<Converted> {
-    convert_controlled(source, target, options, &mut |_| {}, &|| false)
-}
-
-/// [`convert`] with the callbacks the window's queue needs: `progress(0..=1)` as the work goes
-/// and `cancel()` asked between steps. Pictures go through Windows' decode with no inner steps
-/// of their own, so they report zero until written; the video helper's permilles and the sound
-/// and archive encoders' own numbers come through as they are.
+/// `progress(0..=1)` reports as the work goes and `cancel()` is asked between steps. Pictures go
+/// through Windows' decode with no inner steps of their own, so they report zero until written;
+/// the video helper's permilles and the sound and archive encoders' own numbers come through as
+/// they are.
 pub fn convert_controlled(
     source: &Path,
     target: Target,
@@ -178,6 +176,60 @@ fn parse_line(line: &str) -> Option<Line> {
     }
 }
 
+/// [`convert_controlled`] plus where the result goes. The converters write beside the source
+/// (their own rule), so a file bound for an output folder is written beside the source and moved
+/// into its mirrored place; an existing file in the way is kept both, replaced, or sent to the
+/// Recycle Bin first, as `overwrite` asks. `claimed` keeps two jobs of one batch from planning the
+/// same destination.
+#[allow(clippy::too_many_arguments)]
+pub fn convert_placed(
+    source: &Path,
+    target: Target,
+    options: &Options,
+    place: &Place,
+    root: Option<&Path>,
+    overwrite: Overwrite,
+    claimed: &mut std::collections::HashSet<PathBuf>,
+    progress: &mut dyn FnMut(f32),
+    cancel: &dyn Fn() -> bool,
+) -> Result<Converted> {
+    let dest = place::plan(source, target, place, root, overwrite, claimed);
+    if dest != source {
+        place::retire(&dest, overwrite).map_err(|e| anyhow!("{} could not be cleared: {e}", dest.display()))?;
+    }
+    let mut done = convert_controlled(source, target, options, progress, cancel)?;
+    let mut files = Vec::with_capacity(done.files.len());
+    for (i, produced) in done.files.iter().enumerate() {
+        // (a source that writes one file is the rule; a second file keeps its name in the same folder)
+        let want = if i == 0 { dest.clone() } else { spare_name(dest.parent().unwrap_or(Path::new(".")), produced, claimed) };
+        let landed = place::move_into(produced, &want).map_err(|e| anyhow!("{} could not be moved to {}: {e}", produced.display(), want.display()))?;
+        files.push(landed);
+    }
+    done.files = files;
+    Ok(done)
+}
+
+/// The first free name beside `dir` for a file of `produced`'s name that the batch has not claimed.
+fn spare_name(dir: &Path, produced: &Path, claimed: &mut std::collections::HashSet<PathBuf>) -> PathBuf {
+    let name = produced.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let first = dir.join(&name);
+    if !first.exists() && !claimed.contains(&first) {
+        claimed.insert(first.clone());
+        return first;
+    }
+    let stem = Path::new(&name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = Path::new(&name).extension().map(|s| s.to_string_lossy()).unwrap_or_default();
+    let mut n = 2u32;
+    loop {
+        let cand = dir.join(format!("{stem} ({n}).{ext}"));
+        if !cand.exists() && !claimed.contains(&cand) {
+            claimed.insert(cand.clone());
+            return cand;
+        }
+        n += 1;
+    }
+}
+
 /// Converts one video beside itself: the new file is made empty here, the helper fills it, and it
 /// is removed again when the helper fails, crashes, hangs or is cancelled.
 fn convert_video(
@@ -297,7 +349,7 @@ mod tests {
         let src = dir.join("dot.png");
         let img = image::RgbaImage::from_pixel(5, 4, image::Rgba([10, 140, 200, 255]));
         img.save(&src).unwrap();
-        let done = convert(&src, Target::Picture(rf_convert::PictureFormat::Jpeg), &Options::default()).unwrap();
+        let done = convert_controlled(&src, Target::Picture(rf_convert::PictureFormat::Jpeg), &Options::default(), &mut |_| {}, &|| false).unwrap();
         assert_eq!(done.files, vec![dir.join("dot.jpg")]);
         let bytes = std::fs::read(&done.files[0]).unwrap();
         assert!(bytes.starts_with(&[0xFF, 0xD8]), "a JPEG file");
@@ -319,7 +371,7 @@ mod tests {
             .collect();
         sink.write(&frames).unwrap();
         sink.finish().unwrap();
-        let done = convert(&src, Target::Audio(AudioFormat::M4a), &Options::default()).unwrap();
+        let done = convert_controlled(&src, Target::Audio(AudioFormat::M4a), &Options::default(), &mut |_| {}, &|| false).unwrap();
         assert_eq!(done.files, vec![dir.join("tone.m4a")]);
         let bytes = std::fs::read(&done.files[0]).unwrap();
         assert!(bytes.len() > 1000, "an M4A of 0.2 s is more than a header: {}", bytes.len());

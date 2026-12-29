@@ -47,6 +47,22 @@ clicking it stops the batch between files, and inside a file wherever the encode
 A finished row shows what changed in size, like `63 KB → 82 KB (+30%)`. A row that failed reads
 Failed, the reason is written under the options, and its Retry button runs that file again.
 
+## Folders and where results go
+
+A folder dropped on the window is walked up to 8 folders deep and takes up to 5,000 files.
+Dot-named entries and files the converter has no reader for are left out, and the line under the
+options counts them, like `Left out: 1 hidden, 1 not convertible.` Past 5,000 the walk stops and
+says so on the same line.
+
+Results go beside the source by default. The Save row can point them at one folder instead, picked
+with Windows' own browse dialog: the folder you dropped is mirrored under it, so dropping `photos`
+with `photos/2023/a.png` inside writes `out/2023/a.jpg`, and a file dropped by itself lands
+straight in the folder.
+
+The If it is there row says what happens when the result's name is taken: Keep both is the
+default and gives the new file ` (2)`; Replace deletes the old file first; Recycle bin sends the
+old file to the bin, where it can still be brought back.
+
 ## Install
 
 Download the zip from the [releases](https://github.com/pham-noah/rustyconverter/releases) page
@@ -60,6 +76,10 @@ The app is unsigned, so Windows SmartScreen may warn the first time.
 ```
 rustyconverter                          open the window
 rustyconverter --to <format> <files>    convert the files beside themselves, one format for all
+rustyconverter --to <fmt> -r <folders>  walk the folders for the files the converter reads
+rustyconverter --to <fmt> --out <dir>   put the results in this folder, mirroring the folders
+                                        given; a file named by itself lands in <dir>
+--overwrite keep|replace|recycle        what happens to a file already at the result's name
 rustyconverter --version                print the version
 rustyconverter --help                   this text
 ```

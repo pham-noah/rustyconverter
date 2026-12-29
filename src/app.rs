@@ -21,6 +21,7 @@ use crate::defaults::{self, Defaults, Rows};
 use crate::glass::{self, Glass, Poll};
 use crate::look::{self, Look, Watch};
 use crate::palette::Palette;
+use crate::place::{self, Overwrite, Place};
 
 /// Every size the window is drawn with, in logical pixels before the look's text scale. Change
 /// these to restyle the window; nothing below hard-codes a number that matters.
@@ -248,7 +249,7 @@ struct Job {
 enum BatchEvent {
     Started(PathBuf, Target),
     Progress(PathBuf, Target, f32),
-    Done { file: PathBuf, target: Target, bytes_in: u64, bytes_out: u64 },
+    Done { file: PathBuf, target: Target, bytes_in: u64, bytes_out: u64, out: PathBuf },
     Failed(PathBuf, Target, String),
     Stopped(PathBuf, Target),
     Finished,
@@ -257,10 +258,22 @@ enum BatchEvent {
 /// Converts the jobs, one by one, on the worker thread: a file can go to more than one format
 /// and one format to many files. `tx` carries the progress to the window and the lines come
 /// back at the end: what was made, and what failed or left a note. `cancel` stops the batch
-/// between jobs and is asked by the converters between blocks.
-fn run_batch(jobs: &[(PathBuf, Target)], options: &Options, cancel: &AtomicBool, tx: &Sender<BatchEvent>) -> (Vec<String>, Vec<String>) {
+/// between jobs and is asked by the converters between blocks. Where a result goes is the
+/// `place`/`overwrite` pair the window chose; files out of a dropped folder mirror it under an
+/// output folder through `roots`.
+#[allow(clippy::too_many_arguments)]
+fn run_batch(
+    jobs: &[(PathBuf, Target)],
+    options: &Options,
+    place: &Place,
+    overwrite: Overwrite,
+    roots: &HashMap<PathBuf, PathBuf>,
+    cancel: &AtomicBool,
+    tx: &Sender<BatchEvent>,
+) -> (Vec<String>, Vec<String>) {
     let mut made = Vec::new();
     let mut failed = Vec::new();
+    let mut claimed = std::collections::HashSet::new();
     for (file, target) in jobs {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -272,13 +285,20 @@ fn run_batch(jobs: &[(PathBuf, Target)], options: &Options, cancel: &AtomicBool,
         let mut tell = |fraction: f32| {
             let _ = tx.send(BatchEvent::Progress(file.clone(), *target, fraction.clamp(0.0, 1.0)));
         };
-        match convert::convert_controlled(file, *target, options, &mut tell, &stopped) {
+        let root = roots.get(file).map(|p| p.as_path());
+        match convert::convert_placed(file, *target, options, place, root, overwrite, &mut claimed, &mut tell, &stopped) {
             Ok(done) => {
                 let bytes_out = done.files.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
-                let _ = tx.send(BatchEvent::Done { file: file.clone(), target: *target, bytes_in, bytes_out });
+                let out = done.files.first().cloned().unwrap_or_default();
+                let _ = tx.send(BatchEvent::Done { file: file.clone(), target: *target, bytes_in, bytes_out, out });
                 for p in &done.files {
-                    let out = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
-                    made.push(format!("{name} -> {out}"));
+                    // (a file beside the source goes by its name; one sent to a folder shows where it went)
+                    let shown = if p.parent() == file.parent() {
+                        p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
+                    } else {
+                        p.display().to_string()
+                    };
+                    made.push(format!("{name} -> {shown}"));
                 }
                 for note in done.notes {
                     failed.push(format!("{name}: {note}"));
@@ -297,6 +317,27 @@ fn run_batch(jobs: &[(PathBuf, Target)], options: &Options, cancel: &AtomicBool,
     }
     let _ = tx.send(BatchEvent::Finished);
     (made, failed)
+}
+
+/// The line under the options after a drop or a command line gave folders: what the walk left
+/// out, and whether it stopped at the cap.
+fn add_note(got: &rc_core::Collected) -> Option<String> {
+    let mut parts = Vec::new();
+    if got.hidden > 0 {
+        parts.push(format!("{} hidden", got.hidden));
+    }
+    if got.unsupported > 0 {
+        parts.push(format!("{} not convertible", got.unsupported));
+    }
+    let mut line = (!parts.is_empty()).then(|| format!("Left out: {}.", parts.join(", ")));
+    if got.truncated {
+        let stop = format!("Stopped at {} files.", rc_core::MAX_FILES);
+        line = Some(match line {
+            Some(l) => format!("{l} {stop}"),
+            None => stop,
+        });
+    }
+    line
 }
 
 /// The size change of a finished row: `63 KB → 82 KB (+30%)`. None when no size was recorded.
@@ -610,6 +651,15 @@ pub struct Converter {
     glass_shown: bool,
     glass_started: bool,
     files: Vec<PathBuf>,
+    /// For a file found inside a dropped folder, the folder that was dropped: an output folder
+    /// mirrors it.
+    roots: HashMap<PathBuf, PathBuf>,
+    /// Beside the source, or one output folder for everything.
+    place: Place,
+    /// What happens to a file already at the result's name.
+    overwrite: Overwrite,
+    /// The first file the last run wrote, for the toast's "Open folder".
+    last_out: Option<PathBuf>,
     /// The row the preview card shows; `None` when the list is empty.
     selected: Option<usize>,
     /// The formats picked for the selected file, in the order they are offered. Empty when the
@@ -666,6 +716,11 @@ impl Converter {
         cx: &mut Context<Self>,
     ) -> Self {
         let p = look.palette;
+        // a folder given on the command line is walked the same way a drop is
+        let got = rc_core::collect(&files);
+        let note = add_note(&got);
+        let files = got.files;
+        let roots = got.roots;
         let selected = (!files.is_empty()).then_some(0);
         let preview = selected
             .and_then(|i| files.get(i))
@@ -689,12 +744,16 @@ impl Converter {
             glass_shown: false,
             glass_started: false,
             files,
+            roots,
+            place: Place::default(),
+            overwrite: Overwrite::default(),
+            last_out: None,
             selected,
             picked: Vec::new(),
             queue: Vec::new(),
             cancel: None,
             batch_started: None,
-            note: None,
+            note,
             options: Options::default(),
             busy: false,
             results: Vec::new(),
@@ -836,11 +895,17 @@ impl Converter {
 
     // ----------------------------------------------------------------- the actions ----
 
-    /// Queues the files that are new to the list; folders and missing paths are left out.
+    /// Queues the files that are new to the list: folders are walked for what the converter
+    /// reads (dot-named entries and files no reader takes are left out and counted), loose files
+    /// join as they are, and missing paths are left out. Each file walked out of a folder
+    /// remembers that folder, so an output folder can mirror it.
     fn add_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let before = self.files.len();
-        for path in paths {
-            if path.is_file() && !self.files.contains(&path) {
+        let got = rc_core::collect(&paths);
+        let got_note = add_note(&got);
+        self.roots.extend(got.roots);
+        for path in got.files {
+            if !self.files.contains(&path) {
                 if let Some(t) = picture_image(&path, 128) {
                     self.thumbs.insert(path.clone(), t);
                 }
@@ -856,7 +921,7 @@ impl Converter {
         self.error = None;
         if !self.busy {
             self.queue.clear();
-            self.note = None;
+            self.note = got_note;
         }
         self.view_seq = self.view_seq.wrapping_add(1);
         if self.files.len() > before {
@@ -919,6 +984,7 @@ impl Converter {
             return;
         }
         let path = self.files[index].clone();
+        self.roots.remove(&path);
         self.selected = match self.selected {
             _ if self.files.len() <= 1 => None,
             Some(s) if s == index => Some(index.min(self.files.len() - 2)),
@@ -957,6 +1023,8 @@ impl Converter {
 
     fn clear_files(&mut self, cx: &mut Context<Self>) {
         self.files.clear();
+        self.roots.clear();
+        self.last_out = None;
         self.selected = None;
         self.picked.clear();
         self.preview = None;
@@ -1150,9 +1218,12 @@ impl Converter {
         self.view_seq = self.view_seq.wrapping_add(1);
         cx.notify();
         let options = self.options;
+        let place = self.place.clone();
+        let overwrite = self.overwrite;
+        let roots = self.roots.clone();
         cx.spawn_in(window, async move |this, cx| {
             let (tx, rx) = std::sync::mpsc::channel::<BatchEvent>();
-            let work = cx.background_executor().spawn(async move { run_batch(&jobs, &options, &cancel, &tx) });
+            let work = cx.background_executor().spawn(async move { run_batch(&jobs, &options, &place, overwrite, &roots, &cancel, &tx) });
             // the worker reports as it goes; the window reads its mail ten times a second
             loop {
                 cx.background_executor().timer(Duration::from_millis(100)).await;
@@ -1201,7 +1272,10 @@ impl Converter {
                         }
                     }
                 }
-                BatchEvent::Done { file, target, bytes_in, bytes_out } => {
+                BatchEvent::Done { file, target, bytes_in, bytes_out, out } => {
+                    if !out.as_os_str().is_empty() {
+                        self.last_out = Some(out);
+                    }
                     self.set_job(&file, target, JobState::Done { bytes_in, bytes_out });
                 }
                 BatchEvent::Failed(file, target, why) => self.set_job(&file, target, JobState::Failed(why)),
@@ -1639,7 +1713,10 @@ impl Converter {
             let first = self.results[0].clone();
             let more = self.results.len().saturating_sub(1);
             let on_open = cx.listener(move |this, _: &ClickEvent, _, _cx| {
-                if let Some(i) = this.selected {
+                // the file the last run wrote (an output folder may be somewhere else entirely)
+                if let Some(out) = this.last_out.clone().filter(|p| p.exists()) {
+                    reveal(&out);
+                } else if let Some(i) = this.selected {
                     if let Some(f) = this.files.get(i) {
                         reveal(f);
                     }
@@ -1778,6 +1855,57 @@ impl Converter {
             .into_any_element()
     }
 
+    /// Where results go and what happens to a file already there: two small chip rows for the
+    /// whole window, whatever kind of file is picked. Beside the file is the default and what
+    /// rustyfiles does; an output folder mirrors the folders files were dropped as and shows its
+    /// path in the row. Choosing a folder opens Windows' own browse dialog.
+    fn where_row(&self, z: f32, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let beside_on = self.place == Place::Beside;
+        let on_beside = cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.place = Place::Beside;
+            cx.notify();
+        });
+        let on_folder = cx.listener(|this, _: &ClickEvent, _, cx| {
+            if let Some(dir) = place::pick_folder() {
+                this.place = Place::Folder(dir);
+                cx.notify();
+            }
+        });
+        let folder_path: Option<String> = match &self.place {
+            Place::Folder(dir) => Some(dir.display().to_string()),
+            Place::Beside => None,
+        };
+        let save = h_flex()
+            .w_full()
+            .min_w(px(0.0))
+            .gap(px(4.0 * z))
+            .items_center()
+            .child(div().text_size(px(10.5 * z)).text_color(p.text_secondary).child("Save"))
+            .child(chip("rc-place-beside".to_string(), "Beside the file", beside_on, !self.busy, z, p, on_beside))
+            .child(chip("rc-place-folder".to_string(), "A folder", !beside_on, !self.busy, z, p, on_folder))
+            .when_some(folder_path, |d, path| {
+                d.child(div().flex_1().min_w(px(0.0)).text_size(px(10.5 * z)).text_color(p.text).whitespace_nowrap().overflow_hidden().text_ellipsis().child(path))
+            });
+
+        let mut over_chips = Vec::new();
+        for (i, (mode, label)) in [(Overwrite::KeepBoth, "Keep both"), (Overwrite::Replace, "Replace"), (Overwrite::Recycle, "Recycle bin")].into_iter().enumerate() {
+            let on = self.overwrite == mode;
+            let mode_copy = mode;
+            over_chips.push(chip(format!("rc-over-{i}"), label, on, !self.busy, z, p, cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.overwrite = mode_copy;
+                cx.notify();
+            })));
+        }
+        let over = h_flex()
+            .w_full()
+            .gap(px(4.0 * z))
+            .items_center()
+            .child(div().text_size(px(10.5 * z)).text_color(p.text_secondary).child("If it is there"))
+            .children(over_chips);
+
+        v_flex().w_full().pt(px(2.0 * z)).gap(px(4.0 * z)).child(save).child(over).into_any_element()
+    }
+
     /// The options card: the file's name, the formats it can become, the options and the action
     /// bar. A card of its own, separate from the preview.
     fn options_card(&self, z: f32, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1822,6 +1950,7 @@ impl Converter {
                 body.push(div().text_size(px(12.0 * z)).text_color(p.text_secondary).child("Nothing here can be converted yet.").into_any_element());
             }
         }
+        body.push(self.where_row(z, p, cx));
         if let Some(err) = self.error.clone() {
             body.push(
                 v_flex()
