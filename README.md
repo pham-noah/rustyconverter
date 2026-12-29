@@ -61,7 +61,26 @@ straight in the folder.
 
 The If it is there row says what happens when the result's name is taken: Keep both is the
 default and gives the new file ` (2)`; Replace deletes the old file first; Recycle bin sends the
-old file to the bin, where it can still be brought back.
+old file to the bin, where it can still be brought back. Neither ever touches the file you
+dropped, so converting a video to its own format with Replace still writes `name (2).mp4` and
+leaves the original alone.
+
+## Settings and the next launch
+
+The choices you make are kept between launches, in `%APPDATA%\rustyconverter` beside
+`defaults.json`:
+
+- `settings.json` holds the Save row, the If it is there row, the watched folder and
+  Notifications. The Settings button in the footer opens a small panel over the window where all
+  four can be changed. The watched folder takes new files as they land: each one joins the list
+  and converts by the formats picked now. Results the window wrote itself are never taken for
+  arrivals, so a folder that is also the output folder cannot loop.
+- `session.json` holds the file list and the selected row. Open the window with nothing given and
+  the queue from the last launch comes back; files that are no longer on disk drop out quietly,
+  and an empty list removes the file.
+
+With Notifications on, a batch that took more than a few seconds ends with a Windows toast
+saying how it went, like `1 file converted.` or `3 converted, 1 failed.`
 
 ## Install
 

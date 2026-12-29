@@ -9,8 +9,12 @@ mod convert;
 mod defaults;
 mod glass;
 mod look;
+mod notify;
 mod palette;
 mod place;
+mod session;
+mod settings;
+mod watch;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -145,7 +149,8 @@ fn run_cli(files: &[PathBuf], to: &str, cli: &Cli) -> i32 {
         Some(dir) => Place::Folder(dir.clone()),
         None => Place::Beside,
     };
-    let mut claimed: HashSet<PathBuf> = HashSet::new();
+    // (the inputs are claimed up front so no result takes a source's own name)
+    let mut claimed: HashSet<PathBuf> = work.iter().cloned().collect();
     for file in &work {
         let targets = convert::targets_for(std::slice::from_ref(file));
         let want = to.trim().trim_start_matches('.').to_ascii_lowercase();

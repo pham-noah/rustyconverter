@@ -20,8 +20,12 @@ use crate::convert;
 use crate::defaults::{self, Defaults, Rows};
 use crate::glass::{self, Glass, Poll};
 use crate::look::{self, Look, Watch};
+use crate::notify;
 use crate::palette::Palette;
 use crate::place::{self, Overwrite, Place};
+use crate::session::Session;
+use crate::settings::{self, Settings};
+use crate::watch::{self, Watch as FolderWatch};
 
 /// Every size the window is drawn with, in logical pixels before the look's text scale. Change
 /// these to restyle the window; nothing below hard-codes a number that matters.
@@ -249,7 +253,7 @@ struct Job {
 enum BatchEvent {
     Started(PathBuf, Target),
     Progress(PathBuf, Target, f32),
-    Done { file: PathBuf, target: Target, bytes_in: u64, bytes_out: u64, out: PathBuf },
+    Done { file: PathBuf, target: Target, bytes_in: u64, bytes_out: u64, outs: Vec<PathBuf> },
     Failed(PathBuf, Target, String),
     Stopped(PathBuf, Target),
     Finished,
@@ -268,12 +272,15 @@ fn run_batch(
     place: &Place,
     overwrite: Overwrite,
     roots: &HashMap<PathBuf, PathBuf>,
+    queue: &[PathBuf],
     cancel: &AtomicBool,
     tx: &Sender<BatchEvent>,
 ) -> (Vec<String>, Vec<String>) {
     let mut made = Vec::new();
     let mut failed = Vec::new();
-    let mut claimed = std::collections::HashSet::new();
+    // (the queue's own files are claimed before the first plan, so no result can take a
+    // source's name: converting a file to its own format with Replace must not eat it)
+    let mut claimed: std::collections::HashSet<PathBuf> = queue.iter().cloned().collect();
     for (file, target) in jobs {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -289,8 +296,8 @@ fn run_batch(
         match convert::convert_placed(file, *target, options, place, root, overwrite, &mut claimed, &mut tell, &stopped) {
             Ok(done) => {
                 let bytes_out = done.files.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
-                let out = done.files.first().cloned().unwrap_or_default();
-                let _ = tx.send(BatchEvent::Done { file: file.clone(), target: *target, bytes_in, bytes_out, out });
+                let outs = done.files.clone();
+                let _ = tx.send(BatchEvent::Done { file: file.clone(), target: *target, bytes_in, bytes_out, outs });
                 for p in &done.files {
                     // (a file beside the source goes by its name; one sent to a folder shows where it went)
                     let shown = if p.parent() == file.parent() {
@@ -660,6 +667,16 @@ pub struct Converter {
     overwrite: Overwrite,
     /// The first file the last run wrote, for the toast's "Open folder".
     last_out: Option<PathBuf>,
+    /// The saved settings: output folder, overwrite policy, watched folder, notification flag.
+    settings: Settings,
+    /// The live watcher of `settings.watch`, when one is running.
+    watch: Option<FolderWatch>,
+    /// Bumped when the watch starts or stops, so an old polling loop lets go.
+    watch_seq: u32,
+    /// Files this window wrote, by `watch::key`: the watcher must never convert our own results.
+    made: std::collections::HashSet<String>,
+    /// The Settings panel is open over the window.
+    panel: bool,
     /// The row the preview card shows; `None` when the list is empty.
     selected: Option<usize>,
     /// The formats picked for the selected file, in the order they are offered. Empty when the
@@ -716,12 +733,29 @@ impl Converter {
         cx: &mut Context<Self>,
     ) -> Self {
         let p = look.palette;
-        // a folder given on the command line is walked the same way a drop is
+        // a folder given on the command line is walked the same way a drop is; with nothing given,
+        // the queue the last window left comes back from session.json
+        let restored = if files.is_empty() { Some(Session::load()) } else { None };
         let got = rc_core::collect(&files);
         let note = add_note(&got);
-        let files = got.files;
-        let roots = got.roots;
-        let selected = (!files.is_empty()).then_some(0);
+        let mut files = got.files;
+        let mut roots = got.roots;
+        let mut recall = None;
+        if let Some(s) = restored {
+            if files.is_empty() {
+                files = s.files;
+                roots = s.roots;
+                recall = s.selected;
+            }
+        }
+        let selected = recall.and_then(|sel| files.iter().position(|f| *f == sel)).or_else(|| (!files.is_empty()).then_some(0));
+        // where results go and what happens to a file already there come from settings.json
+        let settings = settings::load();
+        let place = match &settings.out {
+            Some(dir) => Place::Folder(dir.clone()),
+            None => Place::Beside,
+        };
+        let overwrite = settings.overwrite;
         let preview = selected
             .and_then(|i| files.get(i))
             .and_then(|f| picture_image(f, 760).map(|img| (f.clone(), img)));
@@ -745,9 +779,14 @@ impl Converter {
             glass_started: false,
             files,
             roots,
-            place: Place::default(),
-            overwrite: Overwrite::default(),
+            place,
+            overwrite,
             last_out: None,
+            settings,
+            watch: None,
+            watch_seq: 0,
+            made: std::collections::HashSet::new(),
+            panel: false,
             selected,
             picked: Vec::new(),
             queue: Vec::new(),
@@ -781,7 +820,83 @@ impl Converter {
             }
         })
         .detach();
+        // a watched folder saved in settings starts watching as the window opens
+        this.save_session();
+        this.start_watch(window, cx);
         this
+    }
+
+    // ----------------------------------------------------------- session & settings ----
+
+    /// Writes the queue to session.json: what is in the list now, and the row that is picked.
+    fn save_session(&self) {
+        Session { files: self.files.clone(), roots: self.roots.clone(), selected: self.selected.and_then(|i| self.files.get(i).cloned()) }.save();
+    }
+
+    /// Copies the live choices into `settings` and writes settings.json.
+    fn save_settings(&mut self) {
+        self.settings.out = match &self.place {
+            Place::Folder(dir) => Some(dir.clone()),
+            Place::Beside => None,
+        };
+        self.settings.overwrite = self.overwrite;
+        self.settings.save();
+    }
+
+    /// Starts (or restarts) watching `settings.watch`. The folder is listed once a second; new
+    /// files that land in it join the list and convert with the formats chosen now. A file this
+    /// window wrote is never taken for an arrival, so a watch that shares its folder with the
+    /// output cannot loop.
+    fn start_watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.watch = self.settings.watch.clone().map(FolderWatch::start);
+        self.watch_seq = self.watch_seq.wrapping_add(1);
+        let seq = self.watch_seq;
+        if self.watch.is_none() {
+            return;
+        }
+        cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_millis(1000)).await;
+            let keep = this.update_in(cx, |this, window, cx| {
+                if this.watch_seq != seq {
+                    return false;
+                }
+                if !this.busy {
+                    if let Some(w) = this.watch.as_mut() {
+                        let fresh: Vec<PathBuf> = w.poll().into_iter().filter(|p| !this.made.contains(&watch::key(p))).collect();
+                        if !fresh.is_empty() {
+                            this.on_arrivals(fresh, window, cx);
+                        }
+                    }
+                }
+                true
+            });
+            if !matches!(keep, Ok(true)) {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    /// Files that landed in the watched folder: they join the list and convert by the formats
+    /// chosen now. One that no picked format can take waits in the list until chosen.
+    fn on_arrivals(&mut self, fresh: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let fresh: Vec<PathBuf> = fresh.into_iter().filter(|p| !self.files.contains(p)).collect();
+        if fresh.is_empty() {
+            return;
+        }
+        self.add_paths(fresh.clone(), cx);
+        let chosen = self.effective_targets();
+        let mut jobs = Vec::new();
+        for t in &chosen {
+            for f in self.batch_for(*t) {
+                if fresh.contains(&f) {
+                    jobs.push((f.clone(), *t));
+                }
+            }
+        }
+        if !jobs.is_empty() {
+            self.start_convert(jobs, window, cx);
+        }
     }
 
     // ------------------------------------------------------------------ the look ----
@@ -924,6 +1039,7 @@ impl Converter {
             self.note = got_note;
         }
         self.view_seq = self.view_seq.wrapping_add(1);
+        self.save_session();
         if self.files.len() > before {
             // the drop landed: a ring of accent washes out over the window while the new rows
             // slide in and flash
@@ -964,6 +1080,7 @@ impl Converter {
         self.view_seq = self.view_seq.wrapping_add(1);
         self.reload_preview();
         self.apply_defaults();
+        self.save_session();
         cx.notify();
     }
 
@@ -1015,6 +1132,7 @@ impl Converter {
                 }
                 this.reload_preview();
                 this.view_seq = this.view_seq.wrapping_add(1);
+                this.save_session();
                 cx.notify();
             });
         })
@@ -1036,6 +1154,7 @@ impl Converter {
             self.note = None;
         }
         self.view_seq = self.view_seq.wrapping_add(1);
+        self.save_session();
         cx.notify();
     }
 
@@ -1221,9 +1340,10 @@ impl Converter {
         let place = self.place.clone();
         let overwrite = self.overwrite;
         let roots = self.roots.clone();
+        let queue = self.files.clone();
         cx.spawn_in(window, async move |this, cx| {
             let (tx, rx) = std::sync::mpsc::channel::<BatchEvent>();
-            let work = cx.background_executor().spawn(async move { run_batch(&jobs, &options, &place, overwrite, &roots, &cancel, &tx) });
+            let work = cx.background_executor().spawn(async move { run_batch(&jobs, &options, &place, overwrite, &roots, &queue, &cancel, &tx) });
             // the worker reports as it goes; the window reads its mail ten times a second
             loop {
                 cx.background_executor().timer(Duration::from_millis(100)).await;
@@ -1272,9 +1392,13 @@ impl Converter {
                         }
                     }
                 }
-                BatchEvent::Done { file, target, bytes_in, bytes_out, out } => {
-                    if !out.as_os_str().is_empty() {
-                        self.last_out = Some(out);
+                BatchEvent::Done { file, target, bytes_in, bytes_out, outs } => {
+                    if let Some(first) = outs.first() {
+                        self.last_out = Some(first.clone());
+                    }
+                    // (the watcher must recognise these as ours wherever they landed)
+                    for p in &outs {
+                        self.made.insert(watch::key(p));
                     }
                     self.set_job(&file, target, JobState::Done { bytes_in, bytes_out });
                 }
@@ -1292,8 +1416,10 @@ impl Converter {
     }
 
     /// The batch is over: what was never begun or cut short reads Stopped, and the lines land.
+    /// When notifications are on and the batch took a while, a toast says how it went.
     fn finish_batch(&mut self, outcome: (Vec<String>, Vec<String>)) {
         let (made, failed) = outcome;
+        let ran = self.batch_started.map(|t| t.elapsed()).unwrap_or_default();
         self.busy = false;
         self.cancel = None;
         self.batch_started = None;
@@ -1312,6 +1438,16 @@ impl Converter {
             });
         }
         self.results = made;
+        if self.settings.notify && ran >= notify::LONG {
+            let done = self.queue.iter().filter(|j| matches!(j.state, JobState::Done { .. })).count();
+            let body = match failed.len() {
+                0 if done == 1 => "1 file converted.".to_string(),
+                0 => format!("{done} files converted."),
+                n if done == 0 => format!("Nothing converted, {n} failed."),
+                n => format!("{done} converted, {n} failed."),
+            };
+            notify::toast("RustyConverter", &body);
+        }
         if !failed.is_empty() {
             self.error = Some(failed.join("\n"));
         }
@@ -1863,11 +1999,13 @@ impl Converter {
         let beside_on = self.place == Place::Beside;
         let on_beside = cx.listener(|this, _: &ClickEvent, _, cx| {
             this.place = Place::Beside;
+            this.save_settings();
             cx.notify();
         });
         let on_folder = cx.listener(|this, _: &ClickEvent, _, cx| {
             if let Some(dir) = place::pick_folder() {
                 this.place = Place::Folder(dir);
+                this.save_settings();
                 cx.notify();
             }
         });
@@ -1893,6 +2031,7 @@ impl Converter {
             let mode_copy = mode;
             over_chips.push(chip(format!("rc-over-{i}"), label, on, !self.busy, z, p, cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.overwrite = mode_copy;
+                this.save_settings();
                 cx.notify();
             })));
         }
@@ -2026,6 +2165,18 @@ impl Converter {
             .border_color(p.border)
             .child(div().text_size(px(11.5 * z)).text_color(p.text_secondary).whitespace_nowrap().overflow_hidden().text_ellipsis().child(summary))
             .child(div().flex_1())
+            .child(chip(
+                "rc-settings".to_string(),
+                "Settings",
+                self.panel,
+                !self.busy,
+                z,
+                p,
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.panel = !this.panel;
+                    cx.notify();
+                }),
+            ))
             .child(go_button(&go_label, go_hint, can_go, self.busy, z, p, on_go));
 
         let body = v_flex()
@@ -2054,6 +2205,115 @@ impl Converter {
                 .child(foot)
                 .into_any_element(),
         )
+    }
+
+    /// The Settings panel: a small card over the window with the four saved choices. Output and
+    /// overwrite are the same switches as the Save and If it is there rows in the options card;
+    /// the watched folder and notifications live here. A click outside the card closes it.
+    fn settings_panel(&self, z: f32, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let close_chip = cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.panel = false;
+            cx.notify();
+        });
+        let close_back = cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.panel = false;
+            cx.notify();
+        });
+        let swallow = cx.listener(|_, _: &ClickEvent, _, _| {});
+
+        let on_watch_off = cx.listener(|this, _: &ClickEvent, window, cx| {
+            this.settings.watch = None;
+            this.settings.save();
+            this.start_watch(window, cx);
+            cx.notify();
+        });
+        let on_watch_folder = cx.listener(|this, _: &ClickEvent, window, cx| {
+            if let Some(dir) = place::pick_folder() {
+                this.settings.watch = Some(dir);
+                this.settings.save();
+                this.start_watch(window, cx);
+                cx.notify();
+            }
+        });
+        let watch_path = self.settings.watch.as_ref().map(|d| d.display().to_string());
+        let watch_on = watch_path.is_some();
+        let watch_row = v_flex()
+            .w_full()
+            .gap(px(4.0 * z))
+            .child(
+                h_flex()
+                    .gap(px(4.0 * z))
+                    .items_center()
+                    .child(div().text_size(px(10.5 * z)).text_color(p.text_secondary).child("Watch folder"))
+                    .child(chip("rc-watch-off".to_string(), "Off", !watch_on, !self.busy, z, p, on_watch_off))
+                    .child(chip("rc-watch-folder".to_string(), "A folder", watch_on, !self.busy, z, p, on_watch_folder)),
+            )
+            .when_some(watch_path, |d, path| {
+                d.child(div().w_full().text_size(px(10.5 * z)).text_color(p.text).whitespace_nowrap().overflow_hidden().text_ellipsis().child(path))
+            })
+            .child(div().w_full().text_size(px(10.5 * z)).text_color(p.text_secondary).child("New files that land in the folder join the list and convert as they arrive."));
+
+        let notify_on = self.settings.notify;
+        let on_notify_off = cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.settings.notify = false;
+            this.settings.save();
+            cx.notify();
+        });
+        let on_notify_on = cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.settings.notify = true;
+            this.settings.save();
+            cx.notify();
+        });
+        let notify_row = v_flex()
+            .w_full()
+            .gap(px(4.0 * z))
+            .child(
+                h_flex()
+                    .gap(px(4.0 * z))
+                    .items_center()
+                    .child(div().text_size(px(10.5 * z)).text_color(p.text_secondary).child("Notifications"))
+                    .child(chip("rc-notify-off".to_string(), "Off", !notify_on, true, z, p, on_notify_off))
+                    .child(chip("rc-notify-on".to_string(), "On", notify_on, true, z, p, on_notify_on)),
+            )
+            .child(div().w_full().text_size(px(10.5 * z)).text_color(p.text_secondary).child("A desktop notification when a batch that took a while ends."));
+
+        let card = v_flex()
+            .id(ElementId::Name("rc-panel-card".into()))
+            .w(px(430.0 * z))
+            .rounded(px(layout::RADIUS))
+            .border_1()
+            .border_color(p.border_strong)
+            .bg(p.window_bg)
+            .p(px(16.0 * z))
+            .gap(px(10.0 * z))
+            .on_click(swallow)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(8.0 * z))
+                    .child(div().text_size(px(15.0 * z)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("Settings"))
+                    .child(div().flex_1())
+                    .child(chip("rc-panel-close".to_string(), "Done", false, true, z, p, close_chip)),
+            )
+            .child(self.where_row(z, p, cx))
+            .child(watch_row)
+            .child(notify_row);
+
+        div()
+            .id(ElementId::Name("rc-panel-back".into()))
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .rounded(px(layout::RADIUS + 2.0))
+            .bg(rgba(0x00000099))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(close_back)
+            .child(card)
+            .into_any_element()
     }
 }
 
@@ -2137,6 +2397,8 @@ impl Render for Converter {
             _ => None,
         };
 
+        let settings_overlay: Option<AnyElement> = self.panel.then(|| self.settings_panel(z, p, cx));
+
         let titlebar_bg = self.titlebar_bg();
         let bar_fg = p.text_secondary;
         div()
@@ -2175,5 +2437,6 @@ impl Render for Converter {
             )
             .children(drop_overlay)
             .children(land_overlay)
+            .children(settings_overlay)
     }
 }

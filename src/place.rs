@@ -65,7 +65,9 @@ pub fn plan(source: &Path, target: Target, place: &Place, root: Option<&Path>, o
     let dir = out_dir(source, place, root);
     let name = rf_convert::target_name(source, target.ext());
     let first = dir.join(&name);
-    if overwrite != Overwrite::KeepBoth && !claimed.contains(&first) {
+    // (the source is never the destination: converting a file to its own format with Replace
+    // or Recycle would retire the original and leave the result in its place)
+    if overwrite != Overwrite::KeepBoth && first != source && !claimed.contains(&first) {
         claimed.insert(first.clone());
         return first;
     }
@@ -237,6 +239,34 @@ mod tests {
         let copy = out.join("d.png");
         std::fs::write(&copy, b"x").unwrap();
         assert_eq!(plan(&copy, jpeg, &beside, None, Overwrite::KeepBoth, &mut claimed), out.join("d.jpg"));
+    }
+
+    #[test]
+    fn the_source_is_never_the_destination_even_with_replace_or_recycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path();
+        let source = out.join("clip.mp4");
+        std::fs::write(&source, b"original").unwrap();
+        let place = Place::Folder(out.to_path_buf());
+        let mp4 = Target::Video(rf_convert::VideoTarget::Mp4H264);
+
+        // converting a file to its own format: Replace must not name the source as the result
+        let mut claimed = HashSet::new();
+        let dest = plan(&source, mp4, &place, None, Overwrite::Replace, &mut claimed);
+        assert_ne!(dest, source, "the original cannot be retired and overwritten by its own result");
+        assert_eq!(dest, out.join("clip (2).mp4"));
+        let mut claimed = HashSet::new();
+        assert_eq!(plan(&source, mp4, &place, None, Overwrite::Recycle, &mut claimed), out.join("clip (2).mp4"));
+
+        // the same when the source is one of several queued files: claimed up front keeps it safe
+        let other = out.join("other.mp4");
+        std::fs::write(&other, b"also mine").unwrap();
+        let mut claimed: HashSet<PathBuf> = [source.clone(), other.clone()].into_iter().collect();
+        let dest = plan(&source, mp4, &Place::Beside, None, Overwrite::Replace, &mut claimed);
+        assert_eq!(dest, out.join("clip (2).mp4"));
+        // nothing was retired on the way
+        assert_eq!(std::fs::read(&source).unwrap(), b"original");
+        assert_eq!(std::fs::read(&other).unwrap(), b"also mine");
     }
 
     #[test]
