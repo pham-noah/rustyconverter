@@ -1,0 +1,85 @@
+name: Release
+
+# A v* tag builds the Windows binary and puts the zip on the release. The upload runs with the
+# workflow's own token, so the asset is attached by github-actions[bot] as the RustyFiles add-on
+# list asks. workflow_dispatch proves the packaging without touching a release.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    name: zip and publish
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Version, from the workspace
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          V=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          test -n "$V"
+          echo "name=$V" >> "$GITHUB_OUTPUT"
+          echo "building $V"
+
+      - name: Build the release binary
+        run: cargo build --release -p rustyconverter
+
+      - name: Binary answers
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./target/release/rustyconverter.exe --version
+
+      - name: Zip it
+        shell: bash
+        run: |
+          set -euo pipefail
+          V="${{ steps.ver.outputs.name }}"
+          OUT="rustyconverter-${V}-x64.zip"
+          mkdir -p pkg
+          cp target/release/rustyconverter.exe README.md LICENSE pkg/
+          cd pkg && 7z a -tzip "../$OUT" . >/dev/null
+          cd ..
+          7z l "$OUT"
+          sha256sum "$OUT"
+
+      - name: Publish
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          V="${{ steps.ver.outputs.name }}"
+          ASSET="rustyconverter-${V}-x64.zip"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "RustyConverter $V" --generate-notes
+          if gh release view "$TAG" --json assets --jq '.assets[].name' | grep -qx "$ASSET"; then
+            echo "$ASSET is already on $TAG - this run only proved the build."
+          else
+            gh release upload "$TAG" "$ASSET"
+          fi
+          gh release view "$TAG" --json url,assets --jq '"\(.url)", (.assets[] | "  \(.name) \(.size) bytes")'
+
+      - name: Keep the zip when the run is not a release
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustyconverter-x64
+          path: rustyconverter-*-x64.zip
+          if-no-files-found: error
