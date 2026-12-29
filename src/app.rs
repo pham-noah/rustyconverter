@@ -46,6 +46,11 @@ mod layout {
     pub const LIST_MS: u64 = 240;
     pub const ROW_MS: u64 = 230;
     pub const OUT_MS: u64 = 170;
+    /// One lap of the light that sweeps while a file is converting (same pace as RustySweep's
+    /// scan bar).
+    pub const SWEEP_MS: u64 = 1300;
+    /// How long the accent ring from a fresh drop washes out over the window.
+    pub const LAND_MS: u64 = 460;
 }
 
 // Enter converts the picked file, the same as the big button.
@@ -359,10 +364,56 @@ fn button(
     base.child(label.to_string()).into_any_element()
 }
 
+/// Backs up a little before it settles, for the tick that lands on a finished conversion.
+fn ease_out_back(t: f32) -> f32 {
+    const C1: f32 = 1.70158;
+    const C3: f32 = C1 + 1.0;
+    1.0 + C3 * (t - 1.0).powi(3) + C1 * (t - 1.0).powi(2)
+}
+
+/// A bar of accent light that sweeps left to right forever, for work in progress: the same
+/// scan bar RustySweep draws under its scanning cards.
+fn sweep_line(p: Palette, z: f32) -> AnyElement {
+    let h = 2.0 * z;
+    let a = p.accent;
+    let soft = Hsla { a: 0.0, ..a };
+    div()
+        .w_full()
+        .h(px(h))
+        .rounded(px(1.0))
+        .overflow_hidden()
+        .bg(Hsla { a: 0.10, ..a })
+        .with_animation(
+            ElementId::Name("rc-sweep".into()),
+            Animation::new(Duration::from_millis(layout::SWEEP_MS)).repeat(),
+            move |el, d| {
+                el.child(
+                    div()
+                        .h_full()
+                        .w(relative(0.34))
+                        .ml(relative(d * 1.34 - 0.34))
+                        .bg(linear_gradient(90., linear_color_stop(soft, 0.0), linear_color_stop(Hsla { a: 0.95, ..a }, 1.0))),
+                )
+            },
+        )
+        .into_any_element()
+}
+
 /// The big action on the action bar: what the window will do, and how to do it from the keyboard.
-fn go_button(label: &str, hint: &str, enabled: bool, z: f32, p: Palette, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> AnyElement {
+/// While it works the label stays on the accent and a band of light runs across the face.
+fn go_button(
+    label: &str,
+    hint: &str,
+    enabled: bool,
+    busy: bool,
+    z: f32,
+    p: Palette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
     let base = h_flex()
         .id(ElementId::Name("rc-go".into()))
+        .relative()
+        .overflow_hidden()
         .h(px(layout::GO_H * z))
         .px(px(15.0 * z))
         .items_center()
@@ -373,8 +424,25 @@ fn go_button(label: &str, hint: &str, enabled: bool, z: f32, p: Palette, on_clic
         .text_size(px(13.0 * z))
         .font_weight(FontWeight::SEMIBOLD)
         .whitespace_nowrap()
-        .cursor_pointer()
         .child(label.to_string())
+        .when(busy, |d| {
+            let ink = p.accent_text;
+            let clear = Hsla { a: 0.0, ..ink };
+            d.child(
+                div()
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .h_full()
+                    .w(relative(0.45))
+                    .bg(linear_gradient(90., linear_color_stop(clear, 0.0), linear_color_stop(Hsla { a: 0.42, ..ink }, 1.0)))
+                    .with_animation(
+                        ElementId::Name("rc-go-sheen".into()),
+                        Animation::new(Duration::from_millis(950)).repeat(),
+                        move |el, d| el.ml(relative(d * 1.45 - 0.45)),
+                    ),
+            )
+        })
         .when(!hint.is_empty(), |d| {
             d.child(
                 div()
@@ -387,8 +455,13 @@ fn go_button(label: &str, hint: &str, enabled: bool, z: f32, p: Palette, on_clic
                     .child(hint.to_string()),
             )
         });
-    let base = if enabled {
-        base.tab_index(0).focus_visible(move |s| s.border_1().border_color(p.text)).on_click(on_click)
+    let base = if busy {
+        base
+    } else if enabled {
+        base.cursor_pointer()
+            .tab_index(0)
+            .focus_visible(move |s| s.border_1().border_color(p.text))
+            .on_click(on_click)
     } else {
         base.opacity(0.4)
     };
@@ -477,6 +550,11 @@ pub struct Converter {
     drag_last: Option<std::time::Instant>,
     /// The watchdog that clears the glow is running.
     drag_watch: bool,
+    /// Counts each fresh drag-over, so every one gets its own fade-in.
+    drag_seq: u32,
+    /// A drop has just landed: the ring that washes out over the window, while it lasts.
+    land: Option<u32>,
+    land_seq: u32,
     /// Bumped whenever what is on screen changes; the cards fade in each time.
     view_seq: u32,
 }
@@ -528,6 +606,9 @@ impl Converter {
             drag_hot: false,
             drag_last: None,
             drag_watch: false,
+            drag_seq: 0,
+            land: None,
+            land_seq: 0,
             view_seq: 0,
         };
         // look.json is followed while the window is open; the file is small and this costs nothing
@@ -654,6 +735,7 @@ impl Converter {
 
     /// Queues the files that are new to the list; folders and missing paths are left out.
     fn add_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let before = self.files.len();
         for path in paths {
             if path.is_file() && !self.files.contains(&path) {
                 if let Some(t) = picture_image(&path, 128) {
@@ -669,6 +751,23 @@ impl Converter {
         self.results.clear();
         self.error = None;
         self.view_seq = self.view_seq.wrapping_add(1);
+        if self.files.len() > before {
+            // the drop landed: a ring of accent washes out over the window while the new rows
+            // slide in and flash
+            self.land_seq = self.land_seq.wrapping_add(1);
+            self.land = Some(self.land_seq);
+            let seq = self.land_seq;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(layout::LAND_MS + 40)).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.land == Some(seq) {
+                        this.land = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         cx.notify();
     }
 
@@ -764,6 +863,9 @@ impl Converter {
         self.drag_last = Some(std::time::Instant::now());
         if hot != self.drag_hot {
             self.drag_hot = hot;
+            if hot {
+                self.drag_seq = self.drag_seq.wrapping_add(1);
+            }
             cx.notify();
         }
         if hot && !self.drag_watch {
@@ -966,6 +1068,7 @@ impl Converter {
         };
         let row = h_flex()
             .id(ElementId::Name(format!("rc-file-{i}").into()))
+            .relative()
             .w_full()
             .h(px(layout::ROW_H * z))
             .flex_shrink_0()
@@ -1026,6 +1129,10 @@ impl Converter {
                 )
             } else {
                 None
+            })
+            .when(self.busy && active, |d| {
+                // the row being converted carries the scan light along its foot
+                d.child(div().absolute().bottom(px(0.0)).left(px(4.0 * z)).right(px(4.0 * z)).child(sweep_line(p, z)))
             });
 
         if is_leaving {
@@ -1041,13 +1148,16 @@ impl Converter {
                 .child(row)
                 .into_any_element()
         } else {
-            // a row that has just arrived slides and fades in on its own key
+            // a row that has just arrived slides and fades in on its own key, with a wash of
+            // accent that dies away behind it
+            let a = p.accent;
             div()
                 .w_full()
+                .rounded(px(9.0))
                 .with_animation(
                     ElementId::Name(format!("rc-in-{key}").into()),
                     Animation::new(Duration::from_millis(layout::ROW_MS)).with_easing(ease_out_quint()),
-                    move |el, t| el.opacity(t).mt(px((1.0 - t) * 6.0)),
+                    move |el, t| el.opacity(t).mt(px((1.0 - t) * 6.0)).bg(Hsla { a: 0.30 * (1.0 - t), ..a }),
                 )
                 .child(row)
                 .into_any_element()
@@ -1171,7 +1281,17 @@ impl Converter {
                             .justify_center()
                             .text_size(px(10.0 * z))
                             .font_weight(FontWeight::BOLD)
-                            .child("✓"),
+                            .child("✓")
+                            // the tick lands with a small overshoot
+                            .with_animation(
+                                ElementId::Name(format!("rc-check-{}", self.view_seq).into()),
+                                Animation::new(Duration::from_millis(320)),
+                                move |el, t| {
+                                    let t = t.clamp(0.0, 1.0);
+                                    let pop = ease_out_back(t);
+                                    el.size(px(17.0 * z * (0.6 + 0.4 * pop))).opacity(t.min(1.0))
+                                },
+                            ),
                     )
                     .child(div().text_size(px(11.5 * z)).text_color(p.text).child(if more > 0 { format!("{first} and {more} more") } else { first.clone() }))
                     .child(
@@ -1241,6 +1361,10 @@ impl Converter {
                     .child(pill),
             )
             .children(toast)
+            .children(self.busy.then(|| {
+                // while the batch runs, the scan light sweeps along the foot of the picture
+                div().absolute().bottom(px(0.0)).left(px(0.0)).right(px(0.0)).child(sweep_line(p, z)).into_any_element()
+            }))
             .into_any_element()
     }
 
@@ -1335,7 +1459,7 @@ impl Converter {
             .border_color(p.border)
             .child(div().text_size(px(11.5 * z)).text_color(p.text_secondary).whitespace_nowrap().overflow_hidden().text_ellipsis().child(summary))
             .child(div().flex_1())
-            .child(go_button(&go_label, go_hint, can_go, z, p, on_go));
+            .child(go_button(&go_label, go_hint, can_go, self.busy, z, p, on_go));
 
         let body = v_flex()
             .w_full()
@@ -1416,13 +1540,35 @@ impl Render for Converter {
                 .items_center()
                 .justify_center()
                 .with_animation(
-                    ElementId::Name("rc-drop-in".into()),
+                    ElementId::Name(format!("rc-drop-{}", self.drag_seq).into()),
                     Animation::new(Duration::from_millis(layout::FADE_MS)).with_easing(ease_out_quint()),
                     move |el, t| el.opacity(t).border_2().border_color(p.accent).mt(px(0.0)).pb(px((1.0 - t) * 6.0)),
                 )
                 .child(div().text_size(px(14.0 * z)).font_weight(FontWeight::SEMIBOLD).text_color(p.accent).child("Drop to add files"))
                 .into_any_element()
         });
+        // a drop has just landed: a ring of accent around the whole window that washes out as
+        // the new files settle in
+        let land_overlay: Option<AnyElement> = match (self.land, self.drag_hot) {
+            (Some(seq), false) => Some(
+                div()
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .size_full()
+                    .rounded(px(layout::RADIUS + 2.0))
+                    .border_2()
+                    .border_color(p.accent)
+                    .bg(Hsla { a: 0.08, ..p.accent })
+                    .with_animation(
+                        ElementId::Name(format!("rc-land-{seq}").into()),
+                        Animation::new(Duration::from_millis(layout::LAND_MS)).with_easing(ease_out_quint()),
+                        move |el, t| el.opacity(1.0 - t.clamp(0.0, 1.0)),
+                    )
+                    .into_any_element(),
+            ),
+            _ => None,
+        };
 
         let titlebar_bg = self.titlebar_bg();
         let bar_fg = p.text_secondary;
@@ -1461,5 +1607,6 @@ impl Render for Converter {
                     .child(body),
             )
             .children(drop_overlay)
+            .children(land_overlay)
     }
 }
