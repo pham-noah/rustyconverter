@@ -35,7 +35,9 @@ The options that matter for the files you picked show up under the list:
 - Tables: comma or semicolon as the CSV separator, and indented or one-line JSON.
 
 A mixed selection shows one set of formats per kind of file. Clicking a format converts the files
-of that kind and leaves the others alone.
+of that kind and leaves the others alone. Click a second format and both stay lit: one press then
+writes each picked format for every file that can take it, so a PNG can become a JPEG and a WebP
+in the same run. The set is kept per kind of file, like the options.
 
 ## Install
 

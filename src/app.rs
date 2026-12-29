@@ -222,14 +222,15 @@ fn pick_files() -> Vec<PathBuf> {
     Vec::new()
 }
 
-/// Converts the files, one by one, off the interface thread. Lines say what was made; files that
-/// failed come back as errors rather than stopping the rest.
-fn run_batch(files: &[PathBuf], target: Target, options: &Options) -> Result<(Vec<String>, Vec<String>), String> {
+/// Converts the jobs, one by one, off the interface thread: a file can go to more than one
+/// format and one format to many files. Lines say what was made; files that failed come back as
+/// errors rather than stopping the rest.
+fn run_batch(jobs: &[(PathBuf, Target)], options: &Options) -> Result<(Vec<String>, Vec<String>), String> {
     let mut made = Vec::new();
     let mut failed = Vec::new();
-    for file in files {
+    for (file, target) in jobs {
         let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| file.display().to_string());
-        match convert::convert(file, target, options) {
+        match convert::convert(file, *target, options) {
             Ok(done) => {
                 for p in &done.files {
                     let out = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
@@ -529,8 +530,9 @@ pub struct Converter {
     files: Vec<PathBuf>,
     /// The row the preview card shows; `None` when the list is empty.
     selected: Option<usize>,
-    /// The format picked for the selected file; `None` is the first one offered.
-    picked: Option<Target>,
+    /// The formats picked for the selected file, in the order they are offered. Empty when the
+    /// window is on its default: the format used last, else the first one offered.
+    picked: Vec<Target>,
     options: Options,
     busy: bool,
     /// `a.png -> a.jpg` lines of the last conversion.
@@ -598,7 +600,7 @@ impl Converter {
             glass_started: false,
             files,
             selected,
-            picked: None,
+            picked: Vec::new(),
             options: Options::default(),
             busy: false,
             results: Vec::new(),
@@ -789,7 +791,7 @@ impl Converter {
             return;
         }
         self.selected = Some(index);
-        self.picked = None;
+        self.picked.clear();
         self.results.clear();
         self.error = None;
         self.view_seq = self.view_seq.wrapping_add(1);
@@ -821,12 +823,13 @@ impl Converter {
             Some(s) if s > index => Some(s - 1),
             other => other,
         };
-        self.picked = None;
+        self.picked.clear();
         self.results.clear();
         self.error = None;
         self.leaving = Some(path.clone());
         self.view_seq = self.view_seq.wrapping_add(1);
         self.reload_preview();
+        self.apply_defaults();
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(layout::OUT_MS + 30)).await;
@@ -851,7 +854,7 @@ impl Converter {
     fn clear_files(&mut self, cx: &mut Context<Self>) {
         self.files.clear();
         self.selected = None;
-        self.picked = None;
+        self.picked.clear();
         self.preview = None;
         self.leaving = None;
         self.results.clear();
@@ -860,12 +863,25 @@ impl Converter {
         cx.notify();
     }
 
-    fn pick_target(&mut self, target: Target, cx: &mut Context<Self>) {
-        self.picked = Some(target);
+    /// A click on a format chip: the format joins the picked set, or leaves it. The first click
+    /// while the window still shows its default set starts from that set, so the shown format
+    /// stays on and the clicked one joins it. The last remaining format stays picked.
+    fn toggle_target(&mut self, target: Target, cx: &mut Context<Self>) {
         self.error = None;
-        if let Some(rows) = self.defaults.rows.get(target.label()).copied() {
-            rows.apply(target, &mut self.options);
+        let offered = self.targets();
+        if self.picked.is_empty() {
+            self.picked = self.effective_targets();
         }
+        if let Some(pos) = self.picked.iter().position(|t| *t == target) {
+            self.picked.remove(pos);
+        } else {
+            self.picked.push(target);
+            if let Some(rows) = self.defaults.rows.get(target.label()).copied() {
+                rows.apply(target, &mut self.options);
+            }
+        }
+        // back in the order the chips are shown
+        self.picked.sort_by_key(|t| offered.iter().position(|o| o == t).unwrap_or(usize::MAX));
         self.keep_choice(cx);
     }
 
@@ -913,36 +929,67 @@ impl Converter {
         }
     }
 
-    /// What the action bar will do: the picked format, else the one used last if this file can
-    /// still take it, else the first offered one.
-    fn effective_target(&self) -> Option<Target> {
+    /// What the action bar will do: the picked formats this file can still take, else the set
+    /// kept for its family, else the format used last if this file can still take it, else the
+    /// first one offered.
+    fn effective_targets(&self) -> Vec<Target> {
         let targets = self.targets();
-        match self.picked {
-            Some(p) if targets.contains(&p) => Some(p),
-            _ => targets
+        let picked: Vec<Target> = self.picked.iter().copied().filter(|t| targets.contains(t)).collect();
+        if !picked.is_empty() {
+            return picked;
+        }
+        let family = self.selected.and_then(|i| self.files.get(i)).and_then(|f| rc_core::family_of(f));
+        if let Some(labels) = family.and_then(|f| self.defaults.picked.get(f.label())) {
+            let kept: Vec<Target> = targets
                 .iter()
                 .copied()
-                .find(|t| Some(t.label()) == self.defaults.last.as_deref())
-                .or_else(|| targets.first().copied()),
+                .filter(|t| labels.iter().any(|l| l == t.label()))
+                .collect();
+            if !kept.is_empty() {
+                return kept;
+            }
         }
+        targets
+            .iter()
+            .copied()
+            .find(|t| Some(t.label()) == self.defaults.last.as_deref())
+            .or_else(|| targets.first().copied())
+            .into_iter()
+            .collect()
     }
 
-    /// Puts the kept rows of the effective format back into the options.
+    /// Puts the kept rows of the effective formats back into the options. Which formats those
+    /// are is [`Self::effective_targets`]'s answer: the picks, the set kept for the family, or
+    /// the format used last.
     fn apply_defaults(&mut self) {
-        let Some(target) = self.effective_target() else { return };
-        if let Some(rows) = self.defaults.rows.get(target.label()).copied() {
-            rows.apply(target, &mut self.options);
+        let targets = self.targets();
+        self.picked.retain(|t| targets.contains(t));
+        for target in self.effective_targets() {
+            if let Some(rows) = self.defaults.rows.get(target.label()).copied() {
+                rows.apply(target, &mut self.options);
+            }
         }
     }
 
-    /// Remembers the format and the rows the window is on now, the way a kept default works in
+    /// Remembers the formats and the rows the window is on now, the way a kept default works in
     /// rustyfiles: the next window opens on them and a plain Enter uses them.
     fn keep_choice(&mut self, cx: &mut Context<Self>) {
-        if let Some(target) = self.effective_target() {
-            self.defaults.last = Some(target.label().to_string());
-            self.defaults.rows.insert(target.label().to_string(), Rows::capture(target, &self.options));
-            self.defaults.save();
+        let chosen = self.effective_targets();
+        if let Some(last) = self.picked.last().copied().or_else(|| chosen.first().copied()) {
+            self.defaults.last = Some(last.label().to_string());
         }
+        for target in &chosen {
+            self.defaults.rows.insert(target.label().to_string(), Rows::capture(*target, &self.options));
+        }
+        if let Some(family) = self.selected.and_then(|i| self.files.get(i)).and_then(|f| rc_core::family_of(f)) {
+            let labels: Vec<String> = chosen.iter().map(|t| t.label().to_string()).collect();
+            if labels.len() > 1 {
+                self.defaults.picked.insert(family.label().to_string(), labels);
+            } else {
+                self.defaults.picked.remove(family.label());
+            }
+        }
+        self.defaults.save();
         cx.notify();
     }
 
@@ -960,16 +1007,25 @@ impl Converter {
         if self.busy {
             return;
         }
-        let Some(target) = self.effective_target() else { return };
-        let files = self.batch_for(target);
-        if files.is_empty() {
+        let targets = self.effective_targets();
+        if targets.is_empty() {
             return;
         }
-        self.start_convert(files, target, window, cx);
+        // every picked format for every file that can take it: one pass writes them all
+        let mut jobs: Vec<(PathBuf, Target)> = Vec::new();
+        for target in targets {
+            for file in self.batch_for(target) {
+                jobs.push((file, target));
+            }
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        self.start_convert(jobs, window, cx);
     }
 
-    fn start_convert(&mut self, files: Vec<PathBuf>, target: Target, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || files.is_empty() {
+    fn start_convert(&mut self, jobs: Vec<(PathBuf, Target)>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || jobs.is_empty() {
             return;
         }
         self.busy = true;
@@ -979,7 +1035,7 @@ impl Converter {
         cx.notify();
         let options = self.options;
         cx.spawn_in(window, async move |this, cx| {
-            let outcome = cx.background_executor().spawn(async move { run_batch(&files, target, &options) }).await;
+            let outcome = cx.background_executor().spawn(async move { run_batch(&jobs, &options) }).await;
             let _ = this.update_in(cx, |this, _window, cx| {
                 this.busy = false;
                 match outcome {
@@ -1445,9 +1501,13 @@ impl Converter {
         let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| file.display().to_string());
         let family = rc_core::family_of(file);
         let targets = self.targets();
-        let chosen = self.effective_target();
+        let chosen = self.effective_targets();
 
-        let plan = chosen.map(|t| format!("→ {}", t.label())).unwrap_or_else(|| "nothing converts this file".to_string());
+        let plan = if chosen.is_empty() {
+            "nothing converts this file".to_string()
+        } else {
+            format!("→ {}", chosen.iter().map(|t| t.label()).collect::<Vec<_>>().join(", "))
+        };
         let name_line = h_flex()
             .w_full()
             .items_baseline()
@@ -1460,8 +1520,8 @@ impl Converter {
             .enumerate()
             .map(|(i, target)| {
                 let target = *target;
-                let is_on = chosen == Some(target);
-                chip(format!("rc-chip-{i}"), target.label(), is_on, !self.busy, z, p, cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_target(target, cx)))
+                let is_on = chosen.contains(&target);
+                chip(format!("rc-chip-{i}"), target.label(), is_on, !self.busy, z, p, cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_target(target, cx)))
             })
             .collect();
 
@@ -1488,19 +1548,26 @@ impl Converter {
             );
         }
 
-        // the action bar at the foot of the card: the summary and the one big action. Every file
-        // in the list that can take the picked format goes with it, so a batch says how many.
-        let batch = chosen.map(|t| self.batch_for(t).len()).unwrap_or(0);
-        let (summary, go_label): (String, String) = match chosen {
-            Some(_) if self.busy => (
-                if batch > 1 { format!("Converting {batch} files") } else { format!("Converting {name}") },
+        // the action bar at the foot of the card: the summary and the one big action. Every
+        // picked format goes to every file in the list that can take it, so a batch says how many.
+        let outputs: usize = chosen.iter().map(|t| self.batch_for(*t).len()).sum();
+        let (summary, go_label): (String, String) = match chosen.len() {
+            0 => ("Nothing to convert".to_string(), "Convert".to_string()),
+            _ if self.busy => (
+                if outputs > 1 { format!("Converting {outputs} files") } else { format!("Converting {name}") },
                 "Converting…".to_string(),
             ),
-            Some(t) if batch > 1 => (format!("{batch} files · {name} and {} more", batch - 1), format!("Convert → {}", t.label())),
-            Some(t) => (format!("1 file · {name}"), format!("Convert → {}", t.label())),
-            None => ("Nothing to convert".to_string(), "Convert".to_string()),
+            1 if outputs > 1 => (
+                format!("{outputs} files · {name} and {} more", outputs - 1),
+                format!("Convert → {}", chosen[0].label()),
+            ),
+            1 => (format!("1 file · {name}"), format!("Convert → {}", chosen[0].label())),
+            _ => (
+                format!("{outputs} outputs · {}", chosen.iter().map(|t| t.label()).collect::<Vec<_>>().join(" + ")),
+                format!("Convert → {} formats", chosen.len()),
+            ),
         };
-        let can_go = !self.busy && chosen.is_some();
+        let can_go = !self.busy && !chosen.is_empty();
         let on_go = cx.listener(|this, _: &ClickEvent, window, cx| this.convert_selected(window, cx));
         let go_hint = if self.busy { "" } else { "Enter" };
         let foot = h_flex()

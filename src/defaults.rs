@@ -128,6 +128,10 @@ pub struct Defaults {
     pub last: Option<String>,
     #[serde(default)]
     pub rows: BTreeMap<String, Rows>,
+    /// The formats picked together, by family ("Pictures", "Sound" ...): the next picture
+    /// selection opens on the same set, so one Enter writes them all again.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub picked: BTreeMap<String, Vec<String>>,
 }
 
 /// Where the defaults live beside the window's own look: `%APPDATA%\rustyconverter`.
@@ -178,6 +182,7 @@ mod tests {
         defaults.rows.insert("JPEG".into(), picture);
         defaults.rows.insert("MP4 (H.264)".into(), video);
         defaults.rows.insert("CSV".into(), table);
+        defaults.picked.insert("Pictures".into(), vec!["JPEG".into(), "WebP".into()]);
 
         let text = serde_json::to_string(&defaults).expect("serialises");
         let back: Defaults = serde_json::from_str(&text).expect("reads back");
@@ -185,6 +190,7 @@ mod tests {
         assert_eq!(back.rows["JPEG"], picture);
         assert_eq!(back.rows["MP4 (H.264)"], video);
         assert_eq!(back.rows["CSV"], table);
+        assert_eq!(back.picked["Pictures"], vec!["JPEG".to_string(), "WebP".to_string()], "the picked set is kept per family");
 
         // into a fresh options set: every kept row lands where it came from
         let mut fresh = Options::default();
@@ -207,7 +213,11 @@ mod tests {
     #[test]
     fn a_first_run_has_no_defaults_and_original_is_kept_as_a_row() {
         let d = Defaults::default();
-        assert!(d.rows.is_empty() && d.last.is_none());
+        assert!(d.rows.is_empty() && d.last.is_none() && d.picked.is_empty());
+        // a file kept before picked sets existed still loads: the new key is optional
+        let legacy: Defaults = serde_json::from_str(r#"{"last":"JPEG","rows":{"JPEG":{"quality":90}}}"#).expect("reads back");
+        assert_eq!(legacy.last.as_deref(), Some("JPEG"));
+        assert!(legacy.picked.is_empty());
         let mut options = Options::default();
         options.picture.max_side = None;
         let rows = Rows::capture(Target::Picture(PictureFormat::Png), &options);
