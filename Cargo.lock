@@ -7218,7 +7218,6 @@ dependencies = [
  "log",
  "raw-window-handle",
  "rc-core",
- "resvg 0.51.0",
  "rf-convert",
  "rf-glass 1.3.0",
  "rf-win",

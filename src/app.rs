@@ -1,8 +1,10 @@
-//! The window: the files to convert, the formats they can become, the options that matter for
-//! them, and a click to convert. Drawn with gpui-kit the way rustyfiles' own windows are, over
-//! HyperGlass when the look asks for it.
+//! The window: the picked file's preview card, its options in a card of their own, and the action
+//! bar that converts it. Two or more files bring in the list at the left (with their thumbnails);
+//! one file or none keeps the list out of the way. Drawn with gpui-kit the way rustyfiles' own
+//! windows are, over HyperGlass when the look asks for it, and animated the way its dialogs are.
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,7 +12,7 @@ use gpui_kit::component::{Theme, ThemeMode, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use rc_core::{Family, FamilyTargets, Options, Target};
+use rc_core::{Family, Options, Target};
 
 use crate::convert;
 use crate::glass::{self, Glass, Poll};
@@ -25,22 +27,29 @@ mod layout {
     pub const MIN_W: f32 = 760.0;
     pub const MIN_H: f32 = 540.0;
     pub const TITLE_H: f32 = 34.0;
-    pub const SIDEBAR_W: f32 = 188.0;
+    pub const LIST_W: f32 = 236.0;
     pub const BODY_PAD: f32 = 8.0;
     pub const BODY_GAP: f32 = 8.0;
-    pub const PANE_PAD_X: f32 = 16.0;
-    pub const PANE_PAD_Y: f32 = 10.0;
-    pub const COLUMN_GAP: f32 = 8.0;
-    pub const RADIUS: f32 = 10.0;
-    pub const ROW_H: f32 = 30.0;
+    pub const CARD_PAD: f32 = 14.0;
+    pub const RADIUS: f32 = 12.0;
+    pub const ROW_H: f32 = 42.0;
     pub const CHIP_H: f32 = 26.0;
     pub const BUTTON_H: f32 = 28.0;
-    pub const LIST_MAX_H: f32 = 180.0;
-    pub const EMPTY_H: f32 = 132.0;
-    pub const MARK_PX: f32 = 18.0;
-    /// How long a change of view or a new result takes to fade in (rustyfiles' 160-200 ms feel).
+    pub const GO_H: f32 = 32.0;
+    pub const THUMB_PX: f32 = 34.0;
+    pub const GLYPH_PX: f32 = 30.0;
+    pub const GLYPH_BIG_PX: f32 = 64.0;
+    pub const ICON_PX: f32 = 72.0;
+    pub const FOOT_H: f32 = 50.0;
+    /// The window fades and slides at rustyfiles' pace (160-220 ms, ease-out quint).
     pub const FADE_MS: u64 = 180;
+    pub const LIST_MS: u64 = 240;
+    pub const ROW_MS: u64 = 230;
+    pub const OUT_MS: u64 = 170;
 }
+
+// Enter converts the picked file, the same as the big button.
+actions!(rc_window, [ConvertSelected]);
 
 /// Starts the window with the look it resolved and the files given on the command line (none
 /// when rustyfiles opened the add-on by itself).
@@ -49,6 +58,7 @@ pub fn run(theme_arg: Option<String>, lang_arg: Option<String>, files: Vec<PathB
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            cx.bind_keys([KeyBinding::new("enter", ConvertSelected, None)]);
             let build = look::windows_build();
             let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
             let look_path = look::resolve_path(std::env::var_os("RUSTYFILES_LOOK").as_deref(), exe_dir.as_deref());
@@ -206,8 +216,8 @@ fn pick_files() -> Vec<PathBuf> {
     Vec::new()
 }
 
-/// Converts every file in `files` to `target` off the interface thread. Lines say what was made;
-/// files that failed come back as errors rather than stopping the rest.
+/// Converts the files, one by one, off the interface thread. Lines say what was made; files that
+/// failed come back as errors rather than stopping the rest.
 fn run_batch(files: &[PathBuf], target: Target, options: &Options) -> Result<(Vec<String>, Vec<String>), String> {
     let mut made = Vec::new();
     let mut failed = Vec::new();
@@ -217,7 +227,7 @@ fn run_batch(files: &[PathBuf], target: Target, options: &Options) -> Result<(Ve
             Ok(done) => {
                 for p in &done.files {
                     let out = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
-                    made.push(format!("{name}  ->  {out}"));
+                    made.push(format!("{name} -> {out}"));
                 }
                 for note in done.notes {
                     failed.push(format!("{name}: {note}"));
@@ -230,6 +240,88 @@ fn run_batch(files: &[PathBuf], target: Target, options: &Options) -> Result<(Ve
         return Err(failed.join("\n"));
     }
     Ok((made, failed))
+}
+
+fn fmt_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    let n = bytes as f64;
+    if n < KB {
+        format!("{} B", bytes)
+    } else if n < KB * KB {
+        format!("{:.0} KB", n / KB)
+    } else {
+        format!("{:.1} MB", n / (KB * KB))
+    }
+}
+
+/// The extension as the glyph writes it: four letters at most, upper case.
+fn ext_label(path: &Path) -> String {
+    let ext = rf_convert::ext_of(path).to_uppercase();
+    if ext.is_empty() {
+        "FILE".to_string()
+    } else {
+        ext.chars().take(4).collect()
+    }
+}
+
+/// A file's glyph: the extension in a tinted tile, tinted by the family it belongs to.
+fn glyph(path: &Path, big: bool, z: f32) -> AnyElement {
+    let (bg, fg) = match rc_core::family_of(path) {
+        Some(Family::Pictures) => (rgba(0x60a5fa26), rgba(0x93c5fdff)),
+        Some(Family::Video) => (rgba(0x2dd4bf26), rgba(0x5eead4ff)),
+        Some(Family::Text) => (rgba(0x94a3b826), rgba(0xcbd5e1ff)),
+        Some(Family::Tables) => (rgba(0x38bdf826), rgba(0x7dd3fcff)),
+        Some(Family::Sound) => (rgba(0xa78bfa26), rgba(0xc4b5fdff)),
+        Some(Family::Archives) => (rgba(0xfbbf2626), rgba(0xfcd34dff)),
+        None => (rgba(0x94a3b826), rgba(0xcbd5e1ff)),
+    };
+    let side = if big { layout::GLYPH_BIG_PX } else { layout::GLYPH_PX };
+    let text = if big { 13.0 * z } else { 9.5 * z };
+    div()
+        .flex_shrink_0()
+        .w(px(side * z))
+        .h(px(side * z))
+        .rounded(px(if big { 12.0 } else { 8.0 }))
+        .bg(bg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(text))
+        .font_weight(FontWeight::BOLD)
+        .text_color(fg)
+        .child(ext_label(path))
+        .into_any_element()
+}
+
+/// Decodes a picture at `max_side` into a GPUI image (BGRA, straight alpha).
+fn picture_image(path: &Path, max_side: u32) -> Option<Arc<RenderImage>> {
+    if rc_core::family_of(path) != Some(Family::Pictures) {
+        return None;
+    }
+    let opened = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let img = opened.decode().ok()?;
+    let small = img.thumbnail(max_side, max_side).to_rgba8();
+    let (w, h) = small.dimensions();
+    let mut data = small.into_raw();
+    for px in data.chunks_exact_mut(4) {
+        px.swap(0, 2); // RGBA -> BGRA
+    }
+    let buf = image::RgbaImage::from_raw(w, h, data)?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
+}
+
+/// The app's own icon for the empty state, from the PNG that is compiled into the exe.
+fn app_icon() -> Option<Arc<RenderImage>> {
+    static BYTES: &[u8] = include_bytes!("../assets/rustyconverter-256.png");
+    let img = image::load_from_memory(BYTES).ok()?;
+    let rgba = img.thumbnail(160, 160).to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut data = rgba.into_raw();
+    for px in data.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    let buf = image::RgbaImage::from_raw(w, h, data)?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
 }
 
 /// One clickable button, drawn like rustyfiles' own.
@@ -246,7 +338,7 @@ fn button(
     let base = div()
         .id(ElementId::Name(id.into()))
         .h(px(layout::BUTTON_H * z))
-        .px(px(12.0 * z))
+        .px(px(11.0 * z))
         .flex()
         .items_center()
         .justify_center()
@@ -267,8 +359,43 @@ fn button(
     base.child(label.to_string()).into_any_element()
 }
 
-/// A small pill: a format to convert to, or one choice of an option. The picked choice carries
-/// the accent edge and its fill.
+/// The big action on the action bar: what the window will do, and how to do it from the keyboard.
+fn go_button(label: &str, hint: &str, enabled: bool, z: f32, p: Palette, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> AnyElement {
+    let base = h_flex()
+        .id(ElementId::Name("rc-go".into()))
+        .h(px(layout::GO_H * z))
+        .px(px(15.0 * z))
+        .items_center()
+        .gap(px(8.0 * z))
+        .rounded(px(9.0))
+        .bg(p.accent)
+        .text_color(p.accent_text)
+        .text_size(px(13.0 * z))
+        .font_weight(FontWeight::SEMIBOLD)
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .child(label.to_string())
+        .when(!hint.is_empty(), |d| {
+            d.child(
+                div()
+                    .px(px(5.0 * z))
+                    .py(px(1.0 * z))
+                    .rounded(px(4.0))
+                    .bg(rgba(0x00000038))
+                    .text_size(px(9.5 * z))
+                    .font_weight(FontWeight::NORMAL)
+                    .child(hint.to_string()),
+            )
+        });
+    let base = if enabled {
+        base.tab_index(0).focus_visible(move |s| s.border_1().border_color(p.text)).on_click(on_click)
+    } else {
+        base.opacity(0.4)
+    };
+    base.into_any_element()
+}
+
+/// A small pill: one format the picked file can become, or one choice of an option.
 fn chip(
     id: String,
     label: &str,
@@ -308,6 +435,12 @@ fn option_group(caption: &str, chips: Vec<AnyElement>, z: f32, p: Palette) -> An
         .into_any_element()
 }
 
+/// Opens Explorer with the file picked (its folder if it is already gone).
+fn reveal(path: &Path) {
+    let arg = format!("/select,{}", path.display());
+    let _ = std::process::Command::new("explorer").arg(arg).spawn();
+}
+
 pub struct Converter {
     focus: FocusHandle,
     look: Look,
@@ -320,19 +453,32 @@ pub struct Converter {
     glass_shown: bool,
     glass_started: bool,
     files: Vec<PathBuf>,
-    /// The kind of file the sidebar has picked; `None` is all files.
-    filter: Option<Family>,
-    /// The small rustyfiles mark, drawn once for the sidebar badge.
-    mark: Option<Arc<RenderImage>>,
-    /// Bumped whenever what is on screen changes; the pane fades in each time.
-    view_seq: u32,
-    families: Vec<FamilyTargets>,
+    /// The row the preview card shows; `None` when the list is empty.
+    selected: Option<usize>,
+    /// The format picked for the selected file; `None` is the first one offered.
+    picked: Option<Target>,
     options: Options,
     busy: bool,
     /// `a.png -> a.jpg` lines of the last conversion.
     results: Vec<String>,
-    /// Why the last conversion (or part of it) failed, or why nothing can be converted.
+    /// Why the last conversion (or part of it) failed.
     error: Option<String>,
+    /// The big preview of the selected picture, decoded once per pick.
+    preview: Option<(PathBuf, Arc<RenderImage>)>,
+    /// Small thumbnails for the list rows, by path.
+    thumbs: HashMap<PathBuf, Arc<RenderImage>>,
+    /// The app icon drawn on the empty card.
+    icon: Option<Arc<RenderImage>>,
+    /// The file being taken out of the list: its row folds away for a moment before it goes.
+    leaving: Option<PathBuf>,
+    /// A drag is over the window right now.
+    drag_hot: bool,
+    /// When the last drag movement was seen, so the glow goes away if the drag leaves the window.
+    drag_last: Option<std::time::Instant>,
+    /// The watchdog that clears the glow is running.
+    drag_watch: bool,
+    /// Bumped whenever what is on screen changes; the cards fade in each time.
+    view_seq: u32,
 }
 
 impl Converter {
@@ -346,9 +492,20 @@ impl Converter {
         cx: &mut Context<Self>,
     ) -> Self {
         let p = look.palette;
-        let families = convert::families(&files);
-        let mut this = Converter {
-            focus: cx.focus_handle(),
+        let selected = (!files.is_empty()).then_some(0);
+        let preview = selected
+            .and_then(|i| files.get(i))
+            .and_then(|f| picture_image(f, 760).map(|img| (f.clone(), img)));
+        let mut thumbs = HashMap::new();
+        for f in &files {
+            if let Some(t) = picture_image(f, 128) {
+                thumbs.insert(f.clone(), t);
+            }
+        }
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let this = Converter {
+            focus,
             look,
             p,
             look_watch,
@@ -358,14 +515,20 @@ impl Converter {
             glass_shown: false,
             glass_started: false,
             files,
-            filter: None,
-            mark: crate::brand::small_logo_image(72),
-            view_seq: 0,
-            families,
+            selected,
+            picked: None,
             options: Options::default(),
             busy: false,
             results: Vec::new(),
             error: None,
+            preview,
+            thumbs,
+            icon: app_icon(),
+            leaving: None,
+            drag_hot: false,
+            drag_last: None,
+            drag_watch: false,
+            view_seq: 0,
         };
         // look.json is followed while the window is open; the file is small and this costs nothing
         cx.spawn_in(window, async move |this, cx| loop {
@@ -375,42 +538,7 @@ impl Converter {
             }
         })
         .detach();
-        this.refresh_targets();
         this
-    }
-
-    /// The files the sidebar filter shows: all of them, or the ones of the picked kind.
-    fn visible_files(&self) -> Vec<PathBuf> {
-        match self.filter {
-            None => self.files.clone(),
-            Some(kind) => self.files.iter().filter(|p| rc_core::family_of(p) == Some(kind)).cloned().collect(),
-        }
-    }
-
-    fn refresh_targets(&mut self) {
-        if let Some(kind) = self.filter {
-            if !self.files.iter().any(|p| rc_core::family_of(p) == Some(kind)) {
-                self.filter = None;
-            }
-        }
-        self.families = convert::families(&self.visible_files());
-    }
-
-    fn pick_filter(&mut self, kind: Option<Family>, cx: &mut Context<Self>) {
-        self.filter = kind;
-        self.results.clear();
-        self.error = None;
-        self.refresh_targets();
-        self.view_seq = self.view_seq.wrapping_add(1);
-        cx.notify();
-    }
-
-    /// The pane's fade key: the look of the list, the filter and the results together.
-    fn pane_animation(&self) -> (ElementId, Animation) {
-        (
-            ElementId::Name(format!("rc-pane-{}", self.view_seq).into()),
-            Animation::new(Duration::from_millis(layout::FADE_MS)).with_easing(ease_out_quint()),
-        )
     }
 
     // ------------------------------------------------------------------ the look ----
@@ -528,12 +656,18 @@ impl Converter {
     fn add_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         for path in paths {
             if path.is_file() && !self.files.contains(&path) {
+                if let Some(t) = picture_image(&path, 128) {
+                    self.thumbs.insert(path.clone(), t);
+                }
                 self.files.push(path);
             }
         }
+        if self.selected.is_none() && !self.files.is_empty() {
+            self.selected = Some(0);
+            self.reload_preview();
+        }
         self.results.clear();
         self.error = None;
-        self.refresh_targets();
         self.view_seq = self.view_seq.wrapping_add(1);
         cx.notify();
     }
@@ -543,25 +677,144 @@ impl Converter {
         self.add_paths(picked, cx);
     }
 
-    fn remove_file(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index < self.files.len() {
-            self.files.remove(index);
+    fn select(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.files.len() || self.selected == Some(index) {
+            return;
         }
+        self.selected = Some(index);
+        self.picked = None;
         self.results.clear();
         self.error = None;
-        self.refresh_targets();
         self.view_seq = self.view_seq.wrapping_add(1);
+        self.reload_preview();
         cx.notify();
+    }
+
+    fn reload_preview(&mut self) {
+        let file = self.selected.and_then(|i| self.files.get(i)).cloned();
+        self.preview = file.and_then(|f| {
+            if self.preview.as_ref().is_some_and(|(p, _)| *p == f) {
+                self.preview.clone()
+            } else {
+                picture_image(&f, 760).map(|img| (f.clone(), img))
+            }
+        });
+    }
+
+    /// Takes a file out of the list: its row folds away first, then the entry goes.
+    fn remove_file(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.files.len() || self.busy {
+            return;
+        }
+        let path = self.files[index].clone();
+        self.selected = match self.selected {
+            _ if self.files.len() <= 1 => None,
+            Some(s) if s == index => Some(index.min(self.files.len() - 2)),
+            Some(s) if s > index => Some(s - 1),
+            other => other,
+        };
+        self.picked = None;
+        self.results.clear();
+        self.error = None;
+        self.leaving = Some(path.clone());
+        self.view_seq = self.view_seq.wrapping_add(1);
+        self.reload_preview();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(layout::OUT_MS + 30)).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(pos) = this.files.iter().position(|f| *f == path) {
+                    this.files.remove(pos);
+                    if this.selected.is_some_and(|s| s > pos) {
+                        this.selected = this.selected.map(|s| s - 1);
+                    }
+                }
+                if this.leaving.as_ref() == Some(&path) {
+                    this.leaving = None;
+                }
+                this.reload_preview();
+                this.view_seq = this.view_seq.wrapping_add(1);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn clear_files(&mut self, cx: &mut Context<Self>) {
         self.files.clear();
-        self.filter = None;
-        self.families.clear();
+        self.selected = None;
+        self.picked = None;
+        self.preview = None;
+        self.leaving = None;
         self.results.clear();
         self.error = None;
         self.view_seq = self.view_seq.wrapping_add(1);
         cx.notify();
+    }
+
+    fn pick_target(&mut self, target: Target, cx: &mut Context<Self>) {
+        self.picked = Some(target);
+        self.error = None;
+        cx.notify();
+    }
+
+    /// A drag is moving over the window (or has left it): keep the glow in step, and bring up a
+    /// watchdog that takes it down as soon as the drag stops coming.
+    fn note_drag(&mut self, hot: bool, cx: &mut Context<Self>) {
+        self.drag_last = Some(std::time::Instant::now());
+        if hot != self.drag_hot {
+            self.drag_hot = hot;
+            cx.notify();
+        }
+        if hot && !self.drag_watch {
+            self.drag_watch = true;
+            cx.spawn(async move |this, cx| loop {
+                cx.background_executor().timer(Duration::from_millis(200)).await;
+                let stale = this
+                    .update(cx, |this, cx| {
+                        let quiet = this.drag_last.is_none_or(|t| t.elapsed() > Duration::from_millis(300));
+                        if quiet {
+                            this.drag_watch = false;
+                            if this.drag_hot {
+                                this.drag_hot = false;
+                                cx.notify();
+                            }
+                        }
+                        quiet
+                    })
+                    .unwrap_or(true);
+                if stale {
+                    break;
+                }
+            })
+            .detach();
+        }
+    }
+
+    /// The formats the selected file can become.
+    fn targets(&self) -> Vec<Target> {
+        match self.selected.and_then(|i| self.files.get(i)) {
+            Some(f) => convert::targets_for(std::slice::from_ref(f)),
+            None => Vec::new(),
+        }
+    }
+
+    /// What the action bar will do: the picked format or the first offered one.
+    fn effective_target(&self) -> Option<Target> {
+        let targets = self.targets();
+        match self.picked {
+            Some(p) if targets.contains(&p) => Some(p),
+            _ => targets.first().copied(),
+        }
+    }
+
+    fn convert_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let (Some(index), Some(target)) = (self.selected, self.effective_target()) else { return };
+        let Some(file) = self.files.get(index).cloned() else { return };
+        self.start_convert(vec![file], target, window, cx);
     }
 
     fn start_convert(&mut self, files: Vec<PathBuf>, target: Target, window: &mut Window, cx: &mut Context<Self>) {
@@ -594,85 +847,12 @@ impl Converter {
         .detach();
     }
 
-    fn has(&self, family: Family) -> bool {
-        self.families.iter().any(|f| f.family == family)
-    }
-
-    /// The left column, laid out like a rustyfiles sidebar: All files, then the kinds of file in
-    /// the list with their counts. Picking one shows only those files and only their formats.
-    fn sidebar(&self, z: f32, p: Palette, cx: &mut Context<Self>) -> AnyElement {
-        let row = |id: String, label: String, count: usize, active: bool, kind: Option<Family>| -> AnyElement {
-            let base = h_flex()
-                .id(ElementId::Name(id.into()))
-                .w_full()
-                .h(px(layout::ROW_H * z))
-                .px(px(8.0 * z))
-                .items_center()
-                .gap(px(6.0 * z))
-                .rounded(px(7.0))
-                .border_1()
-                .border_color(if active { p.selection_border } else { Hsla { a: 0.0, ..p.border } })
-                .bg(if active { p.selection } else { Hsla { a: 0.0, ..p.hover } })
-                .cursor_pointer()
-                .tab_index(0)
-                .focus_visible(move |s| s.border_color(p.accent))
-                .child(div().text_size(px(12.5 * z)).text_color(p.text).child(label))
-                .child(div().flex_1())
-                .child(div().text_size(px(10.5 * z)).text_color(p.text_tertiary).child(count.to_string()));
-            base.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_filter(kind, cx))).into_any_element()
-        };
-
-        let mut rows: Vec<AnyElement> = Vec::new();
-        rows.push(row("rc-nav-all".to_string(), "All files".to_string(), self.files.len(), self.filter.is_none(), None));
-        let kinds: Vec<(Family, usize)> = [Family::Pictures, Family::Video, Family::Text, Family::Tables, Family::Sound, Family::Archives]
-            .into_iter()
-            .filter_map(|f| {
-                let n = self.files.iter().filter(|p| rc_core::family_of(p) == Some(f)).count();
-                (n > 0).then_some((f, n))
-            })
-            .collect();
-        if !kinds.is_empty() {
-            rows.push(div().pt(px(6.0 * z)).pb(px(1.0 * z)).px(px(8.0 * z)).text_size(px(10.5 * z)).text_color(p.text_tertiary).child("Kinds").into_any_element());
-            for (f, n) in kinds {
-                rows.push(row(format!("rc-nav-{}", f.label()), f.label().to_string(), n, self.filter == Some(f), Some(f)));
-            }
-        }
-
-        // the badge at the foot of the sidebar: the rustyfiles mark and what the window is
-        let badge = h_flex()
-            .px(px(8.0 * z))
-            .pb(px(2.0 * z))
-            .items_center()
-            .gap(px(6.0 * z))
-            .when_some(self.mark.clone(), |d, m| d.child(img(m).size(px(layout::MARK_PX * z))))
-            .child(div().text_size(px(10.5 * z)).text_color(p.text_tertiary).child("for RustyFiles"));
-
-        v_flex()
-            .w(px(layout::SIDEBAR_W * z))
-            .flex_shrink_0()
-            .h_full()
-            .gap(px(1.0 * z))
-            .rounded(px(layout::RADIUS))
-            .border_1()
-            .border_color(p.border)
-            .bg(p.card_bg)
-            .p(px(6.0 * z))
-            .child(v_flex().w_full().gap(px(1.0 * z)).children(rows))
-            .child(div().flex_1())
-            .child(badge)
-            .into_any_element()
-    }
-
     // ------------------------------------------------------------------ the parts ----
 
-    /// The options that matter for the families on screen: quality and size for pictures, bitrate
-    /// for sound, video quality and size for video, delimiter and JSON layout for tables.
-    fn options_panel(&self, z: f32, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.families.is_empty() {
-            return None;
-        }
+    /// The options that matter for the picked file's family.
+    fn options_panel(&self, family: Family, z: f32, p: Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut groups: Vec<AnyElement> = Vec::new();
-        if self.has(Family::Pictures) {
+        if family == Family::Pictures {
             let current = self.options.picture.quality;
             let chips = [75u8, 85, 90, 95, 100]
                 .iter()
@@ -697,7 +877,7 @@ impl Converter {
                 .collect();
             groups.push(option_group("Largest side", chips, z, p));
         }
-        if self.has(Family::Sound) || self.has(Family::Video) {
+        if family == Family::Sound || family == Family::Video {
             let current = self.options.audio.bitrate_kbps;
             let chips = [128u32, 192, 256, 320]
                 .iter()
@@ -710,7 +890,7 @@ impl Converter {
                 .collect();
             groups.push(option_group("Bitrate for MP3 and M4A", chips, z, p));
         }
-        if self.has(Family::Video) {
+        if family == Family::Video {
             let current = self.options.video.quality;
             let qualities = [(rf_convert::VideoQuality::Low, "Low"), (rf_convert::VideoQuality::Medium, "Medium"), (rf_convert::VideoQuality::High, "High")];
             let chips = qualities
@@ -737,7 +917,7 @@ impl Converter {
                 .collect();
             groups.push(option_group("Video resolution", chips, z, p));
         }
-        if self.has(Family::Tables) {
+        if family == Family::Tables {
             let semicolon = self.options.table.semicolon;
             let chips = [(false, "Comma"), (true, "Semicolon")]
                 .iter()
@@ -761,73 +941,428 @@ impl Converter {
                 .collect();
             groups.push(option_group("JSON", chips, z, p));
         }
-        if groups.is_empty() {
-            return None;
-        }
-        Some(v_flex().w_full().gap(px(6.0 * z)).child(h_flex().w_full().flex_wrap().gap(px(12.0 * z)).children(groups)).into_any_element())
+        groups
     }
 
-    /// The format pills. One family fills the row under "Convert to"; a mixed selection gets one
-    /// row per family, each converting only that family's files.
-    fn targets_panel(&self, z: f32, p: Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        if self.families.is_empty() {
-            let message = if self.files.is_empty() { None } else { Some("Nothing here can be converted yet.") };
-            return message
-                .map(|m| vec![div().text_size(px(12.0 * z)).text_color(p.text_secondary).child(m).into_any_element()])
-                .unwrap_or_default();
-        }
-        let mut out = Vec::new();
-        if self.families.len() == 1 {
-            let fam = &self.families[0];
-            let chips: Vec<AnyElement> = fam
-                .targets
-                .iter()
-                .enumerate()
-                .map(|(i, target)| {
-                    let target = *target;
-                    let files = fam.files.clone();
-                    let on_click = cx.listener(move |this, _: &ClickEvent, window, cx| this.start_convert(files.clone(), target, window, cx));
-                    chip(format!("rc-chip-{i}"), target.label(), false, !self.busy, z, p, on_click)
-                })
-                .collect();
-            out.push(
+    /// One row of the list at the left: thumbnail (or glyph), name, folder. Folds away when the
+    /// file is being taken out.
+    fn list_row(&self, i: usize, file: &Path, is_leaving: bool, z: f32, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| file.display().to_string());
+        let key = name.clone();
+        let folder = file.parent().map(|d| d.display().to_string()).unwrap_or_default();
+        let active = self.selected == Some(i) && !is_leaving;
+        let on_click = cx.listener(move |this, _: &ClickEvent, _, cx| this.select(i, cx));
+        let thumb: AnyElement = match self.thumbs.get(file) {
+            Some(t) => div()
+                .flex_shrink_0()
+                .w(px(layout::THUMB_PX * z))
+                .h(px(layout::THUMB_PX * z))
+                .rounded(px(8.0))
+                .overflow_hidden()
+                .bg(p.card_bg)
+                .child(img(t.clone()).size_full().object_fit(ObjectFit::Cover))
+                .into_any_element(),
+            None => glyph(file, false, z),
+        };
+        let row = h_flex()
+            .id(ElementId::Name(format!("rc-file-{i}").into()))
+            .w_full()
+            .h(px(layout::ROW_H * z))
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(8.0 * z))
+            .px(px(6.0 * z))
+            .rounded(px(9.0))
+            .border_1()
+            .border_color(if active { p.selection_border } else { Hsla { a: 0.0, ..p.border } })
+            .bg(if active { p.selection } else { Hsla { a: 0.0, ..p.hover } })
+            .cursor_pointer()
+            .tab_index(0)
+            .focus_visible(move |s| s.border_color(p.accent))
+            .on_click(on_click)
+            .child(thumb)
+            .child(
                 v_flex()
-                    .w_full()
-                    .gap(px(4.0 * z))
-                    .child(div().text_size(px(11.5 * z)).text_color(p.text_secondary).child(if self.busy { "Converting…" } else { "Convert to" }))
-                    .child(h_flex().w_full().flex_wrap().gap(px(4.0 * z)).children(chips))
-                    .into_any_element(),
-            );
-            return out;
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .gap(px(1.0 * z))
+                    .child(div().text_size(px(12.5 * z)).text_color(p.text).whitespace_nowrap().overflow_hidden().text_ellipsis().child(key.clone()))
+                    .child(div().text_size(px(10.0 * z)).text_color(p.text_tertiary).whitespace_nowrap().overflow_hidden().text_ellipsis().child(folder)),
+            )
+            .children(if self.busy && active {
+                Some(
+                    div()
+                        .w(px(8.0 * z))
+                        .h(px(8.0 * z))
+                        .rounded_full()
+                        .bg(p.accent)
+                        .with_animation(
+                            "rc-busy-dot",
+                            Animation::new(Duration::from_millis(800)).repeat(),
+                            move |el, t| el.opacity(0.35 + 0.65 * (0.5 - 0.5 * (t * std::f32::consts::TAU).cos())),
+                        )
+                        .into_any_element(),
+                )
+            } else if active {
+                let on_remove = cx.listener(move |this, _: &ClickEvent, _, cx| this.remove_file(i, cx));
+                Some(
+                    div()
+                        .id(ElementId::Name(format!("rc-remove-{i}").into()))
+                        .w(px(22.0 * z))
+                        .h(px(22.0 * z))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.0))
+                        .text_size(px(13.0 * z))
+                        .text_color(p.text_secondary)
+                        .cursor_pointer()
+                        .tab_index(0)
+                        .focus_visible(move |s| s.border_color(p.accent))
+                        .hover(move |s| s.bg(p.hover).text_color(p.danger))
+                        .on_click(on_remove)
+                        .child("×")
+                        .into_any_element(),
+                )
+            } else {
+                None
+            });
+
+        if is_leaving {
+            // fold the row away: height and opacity drop together, the content clips
+            div()
+                .w_full()
+                .overflow_hidden()
+                .with_animation(
+                    ElementId::Name(format!("rc-out-{name}").into()),
+                    Animation::new(Duration::from_millis(layout::OUT_MS)).with_easing(ease_in_out),
+                    move |el, t| el.h(px(layout::ROW_H * z * (1.0 - t))).opacity(1.0 - t),
+                )
+                .child(row)
+                .into_any_element()
+        } else {
+            // a row that has just arrived slides and fades in on its own key
+            div()
+                .w_full()
+                .with_animation(
+                    ElementId::Name(format!("rc-in-{key}").into()),
+                    Animation::new(Duration::from_millis(layout::ROW_MS)).with_easing(ease_out_quint()),
+                    move |el, t| el.opacity(t).mt(px((1.0 - t) * 6.0)),
+                )
+                .child(row)
+                .into_any_element()
         }
-        for fam in &self.families {
-            let chips: Vec<AnyElement> = fam
-                .targets
-                .iter()
-                .enumerate()
-                .map(|(i, target)| {
-                    let target = *target;
-                    let files = fam.files.clone();
-                    let on_click = cx.listener(move |this, _: &ClickEvent, window, cx| this.start_convert(files.clone(), target, window, cx));
-                    chip(format!("rc-chip-{}-{i}", fam.family.label()), target.label(), false, !self.busy, z, p, on_click)
-                })
-                .collect();
-            out.push(
-                v_flex()
+    }
+
+    /// The list at the left: shown once there are two files or more, sliding in when it appears.
+    fn list_column(&self, z: f32, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let rows: Vec<AnyElement> = self
+            .files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| self.list_row(i, f, self.leaving.as_ref() == Some(f), z, p, cx))
+            .collect();
+        let on_add = cx.listener(|this, _: &ClickEvent, _w, cx| this.add_files(cx));
+        let on_clear = cx.listener(|this, _: &ClickEvent, _w, cx| this.clear_files(cx));
+        let count = format!("Files ({})", self.files.len());
+
+        let column = v_flex()
+            .w(px(layout::LIST_W * z))
+            .h_full()
+            .flex_shrink_0()
+            .gap(px(4.0 * z))
+            .rounded(px(layout::RADIUS))
+            .border_1()
+            .border_color(p.border)
+            .bg(p.card_bg)
+            .p(px(6.0 * z))
+            .drag_over::<ExternalPaths>(move |st, _, _, _| st.border_color(p.accent))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.add_paths(paths.paths().to_vec(), cx)))
+            .child(
+                h_flex()
                     .w_full()
-                    .gap(px(3.0 * z))
+                    .items_center()
+                    .gap(px(6.0 * z))
+                    .px(px(4.0 * z))
+                    .child(div().text_size(px(12.0 * z)).text_color(p.text_secondary).child(count))
+                    .child(div().flex_1())
                     .child(
-                        h_flex()
-                            .gap(px(5.0 * z))
-                            .items_center()
-                            .child(div().text_size(px(11.5 * z)).text_color(p.text_secondary).child(fam.family.label().to_string()))
-                            .child(div().text_size(px(10.5 * z)).text_color(p.text_tertiary).child(if fam.files.len() == 1 { "1 file".to_string() } else { format!("{} files", fam.files.len()) })),
+                        div()
+                            .id(ElementId::Name("rc-clear".into()))
+                            .px(px(6.0 * z))
+                            .py(px(2.0 * z))
+                            .rounded(px(6.0))
+                            .text_size(px(11.0 * z))
+                            .text_color(p.text_secondary)
+                            .cursor_pointer()
+                            .tab_index(0)
+                            .focus_visible(move |s| s.border_color(p.accent))
+                            .hover(move |s| s.bg(p.hover).text_color(p.text))
+                            .on_click(on_clear)
+                            .child("Clear"),
                     )
-                    .child(h_flex().w_full().flex_wrap().gap(px(4.0 * z)).children(chips))
+                    .child(button("rc-add", "+ Add", true, !self.busy, z, p, on_add)),
+            )
+            .child(v_flex().id("rc-files").flex_1().min_h(px(0.0)).gap(px(2.0 * z)).overflow_y_scroll().children(rows));
+
+        // the whole column eases in from the left when the second file arrives
+        div()
+            .h_full()
+            .overflow_hidden()
+            .with_animation(
+                ElementId::Name("rc-list-in".into()),
+                Animation::new(Duration::from_millis(layout::LIST_MS)).with_easing(ease_out_quint()),
+                move |el, t| el.w(px(layout::LIST_W * z * t)).opacity(t),
+            )
+            .child(column)
+            .into_any_element()
+    }
+
+    /// The preview card: the picked file's picture big, its name and size on a pill. A card of
+    /// its own, never the same box as the options.
+    fn preview_card(&self, z: f32, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let selected = self.selected.and_then(|i| self.files.get(i)).cloned();
+        let Some(file) = selected else {
+            return self.empty_card(z, p, cx);
+        };
+        let size = std::fs::metadata(&file).map(|m| fmt_bytes(m.len())).unwrap_or_default();
+        let pill = if size.is_empty() { ext_label(&file) } else { format!("{} · {}", ext_label(&file), size) };
+
+        let inner: AnyElement = match (&self.preview, Some(&file)) {
+            (Some((path, picture)), Some(cur)) if path == cur => img(picture.clone()).size_full().object_fit(ObjectFit::Contain).into_any_element(),
+            _ => v_flex().size_full().items_center().justify_center().child(glyph(&file, true, z)).into_any_element(),
+        };
+
+        // what the last run made, in the corner of the preview like a small notice
+        let toast: Option<AnyElement> = if self.results.is_empty() {
+            None
+        } else {
+            let first = self.results[0].clone();
+            let more = self.results.len().saturating_sub(1);
+            let on_open = cx.listener(move |this, _: &ClickEvent, _, _cx| {
+                if let Some(i) = this.selected {
+                    if let Some(f) = this.files.get(i) {
+                        reveal(f);
+                    }
+                }
+            });
+            Some(
+                h_flex()
+                    .absolute()
+                    .right(px(12.0 * z))
+                    .top(px(12.0 * z))
+                    .items_center()
+                    .gap(px(8.0 * z))
+                    .px(px(10.0 * z))
+                    .py(px(6.0 * z))
+                    .rounded(px(9.0))
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .bg(p.card_bg)
+                    .child(
+                        div()
+                            .w(px(17.0 * z))
+                            .h(px(17.0 * z))
+                            .rounded_full()
+                            .bg(p.accent)
+                            .text_color(p.accent_text)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(10.0 * z))
+                            .font_weight(FontWeight::BOLD)
+                            .child("✓"),
+                    )
+                    .child(div().text_size(px(11.5 * z)).text_color(p.text).child(if more > 0 { format!("{first} and {more} more") } else { first.clone() }))
+                    .child(
+                        div()
+                            .id(ElementId::Name("rc-open-folder".into()))
+                            .text_size(px(11.5 * z))
+                            .text_color(p.accent)
+                            .cursor_pointer()
+                            .tab_index(0)
+                            .focus_visible(move |s| s.border_color(p.accent))
+                            .on_click(on_open)
+                            .child("Open folder"),
+                    )
+                    .with_animation(
+                        ElementId::Name(format!("rc-toast-{}", self.view_seq).into()),
+                        Animation::new(Duration::from_millis(layout::FADE_MS + 40)).with_easing(ease_out_quint()),
+                        move |el, t| el.opacity(t).mt(px(8.0 * (1.0 - t))),
+                    )
+                    .into_any_element(),
+            )
+        };
+
+        let key = format!("rc-preview-{}", self.view_seq);
+        let picture_area = div()
+            .w_full()
+            .h_full()
+            .rounded(px(8.0))
+            .overflow_hidden()
+            .bg(p.content_bg)
+            .flex()
+            .items_center()
+            .justify_center()
+            .with_animation(
+                ElementId::Name(key.into()),
+                Animation::new(Duration::from_millis(layout::FADE_MS + 20)).with_easing(ease_out_quint()),
+                move |el, t| el.opacity(t),
+            )
+            .child(inner);
+        div()
+            .relative()
+            .flex_1()
+            .w_full()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .rounded(px(layout::RADIUS))
+            .border_1()
+            .border_color(p.border)
+            .bg(p.card_bg)
+            .overflow_hidden()
+            .child(
+                v_flex()
+                    .size_full()
+                    .p(px(layout::BODY_PAD * z))
+                    .child(picture_area),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(14.0 * z))
+                    .left(px(14.0 * z))
+                    .px(px(8.0 * z))
+                    .py(px(2.0 * z))
+                    .rounded_full()
+                    .bg(rgba(0x00000073))
+                    .text_size(px(10.0 * z))
+                    .text_color(rgba(0xd7e4e4ff))
+                    .child(pill),
+            )
+            .children(toast)
+            .into_any_element()
+    }
+
+    /// The empty window: the app's own icon, a line, and the way in.
+    fn empty_card(&self, z: f32, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let on_add = cx.listener(|this, _: &ClickEvent, _w, cx| this.add_files(cx));
+        v_flex()
+            .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .items_center()
+            .justify_center()
+            .gap(px(10.0 * z))
+            .rounded(px(layout::RADIUS))
+            .border_1()
+            .border_color(p.border)
+            .bg(p.card_bg)
+            .when_some(self.icon.clone(), |d, icon| d.child(img(icon).size(px(layout::ICON_PX * z))))
+            .child(div().text_size(px(14.0 * z)).text_color(p.text).child("Drop files here"))
+            .child(div().text_size(px(11.5 * z)).text_color(p.text_secondary).child("or pick them from the computer"))
+            .child(div().mt(px(4.0 * z)).child(button("rc-add-empty", "+ Add files", true, !self.busy, z, p, on_add)))
+            .into_any_element()
+    }
+
+    /// The options card: the file's name, the formats it can become, the options and the action
+    /// bar. A card of its own, separate from the preview.
+    fn options_card(&self, z: f32, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let file = self.selected.and_then(|i| self.files.get(i))?;
+        let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| file.display().to_string());
+        let family = rc_core::family_of(file);
+        let targets = self.targets();
+        let chosen = self.effective_target();
+
+        let plan = chosen.map(|t| format!("→ {}", t.label())).unwrap_or_else(|| "nothing converts this file".to_string());
+        let name_line = h_flex()
+            .w_full()
+            .items_baseline()
+            .gap(px(8.0 * z))
+            .child(div().text_size(px(15.0 * z)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).whitespace_nowrap().overflow_hidden().text_ellipsis().child(name.clone()))
+            .child(div().text_size(px(11.5 * z)).text_color(p.text_secondary).whitespace_nowrap().child(plan));
+
+        let chips: Vec<AnyElement> = targets
+            .iter()
+            .enumerate()
+            .map(|(i, target)| {
+                let target = *target;
+                let is_on = chosen == Some(target);
+                chip(format!("rc-chip-{i}"), target.label(), is_on, !self.busy, z, p, cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_target(target, cx)))
+            })
+            .collect();
+
+        let mut body: Vec<AnyElement> = vec![name_line.into_any_element()];
+        match family {
+            Some(f) => {
+                if !chips.is_empty() {
+                    body.push(div().pt(px(2.0 * z)).text_size(px(10.5 * z)).text_color(p.text_secondary).child("Convert to").into_any_element());
+                    body.push(h_flex().w_full().flex_wrap().gap(px(4.0 * z)).children(chips).into_any_element());
+                }
+                body.extend(self.options_panel(f, z, p, cx));
+            }
+            None => {
+                body.push(div().text_size(px(12.0 * z)).text_color(p.text_secondary).child("Nothing here can be converted yet.").into_any_element());
+            }
+        }
+        if let Some(err) = self.error.clone() {
+            body.push(
+                v_flex()
+                    .w_full()
+                    .gap(px(1.0 * z))
+                    .children(err.lines().map(|l| div().text_size(px(11.5 * z)).text_color(p.danger).child(l.to_string())))
                     .into_any_element(),
             );
         }
-        out
+
+        // the action bar at the foot of the card: the summary and the one big action
+        let (summary, go_label): (String, String) = match chosen {
+            Some(_) if self.busy => (format!("Converting {name}"), "Converting…".to_string()),
+            Some(t) => (format!("1 file · {name}"), format!("Convert → {}", t.label())),
+            None => ("Nothing to convert".to_string(), "Convert".to_string()),
+        };
+        let can_go = !self.busy && chosen.is_some();
+        let on_go = cx.listener(|this, _: &ClickEvent, window, cx| this.convert_selected(window, cx));
+        let go_hint = if self.busy { "" } else { "Enter" };
+        let foot = h_flex()
+            .w_full()
+            .h(px(layout::FOOT_H * z))
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(10.0 * z))
+            .px(px(layout::CARD_PAD * z))
+            .border_t_1()
+            .border_color(p.border)
+            .child(div().text_size(px(11.5 * z)).text_color(p.text_secondary).whitespace_nowrap().overflow_hidden().text_ellipsis().child(summary))
+            .child(div().flex_1())
+            .child(go_button(&go_label, go_hint, can_go, z, p, on_go));
+
+        let body = v_flex()
+            .w_full()
+            .gap(px(7.0 * z))
+            .px(px(layout::CARD_PAD * z))
+            .pt(px(10.0 * z))
+            .pb(px(10.0 * z))
+            .children(body)
+            .with_animation(
+                ElementId::Name(format!("rc-opts-{}", self.view_seq).into()),
+                Animation::new(Duration::from_millis(layout::FADE_MS)).with_easing(ease_out_quint()),
+                move |el, t| el.opacity(t).mt(px(6.0 * (1.0 - t))),
+            );
+
+        Some(
+            v_flex()
+                .w_full()
+                .flex_shrink_0()
+                .rounded(px(layout::RADIUS))
+                .border_1()
+                .border_color(p.border)
+                .bg(p.card_bg)
+                .overflow_hidden()
+                .child(body)
+                .child(foot)
+                .into_any_element(),
+        )
     }
 }
 
@@ -841,173 +1376,75 @@ impl Render for Converter {
         let p = self.p;
         let z = self.look.text_px / 16.0;
 
-        // the title bar
-        let titlebar_bg = self.titlebar_bg();
-        let bar_fg = p.text_secondary;
+        // the list only expands when there is more than one file (or a row is folding away)
+        let show_list = self.files.len() >= 2 || self.leaving.is_some();
+        let list_column = show_list.then(|| self.list_column(z, p, cx));
 
-        // the files card: what the sidebar filter shows
-        let visible: Vec<(usize, PathBuf)> = self
-            .files
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| self.filter.is_none_or(|kind| rc_core::family_of(p) == Some(kind)))
-            .map(|(i, p)| (i, p.clone()))
-            .collect();
-        let file_rows: Vec<AnyElement> = visible
-            .iter()
-            .map(|(i, f)| {
-                let (i, f) = (*i, f.clone());
-                let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| f.display().to_string());
-                let folder = f.parent().map(|d| d.display().to_string()).unwrap_or_default();
-                let on_remove = cx.listener(move |this, _: &ClickEvent, _, cx| this.remove_file(i, cx));
-                h_flex()
-                    .id(ElementId::Name(format!("rc-file-{i}").into()))
-                    .w_full()
-                    .items_center()
-                    .gap(px(8.0 * z))
-                    .py(px(3.0 * z))
-                    .px(px(8.0 * z))
-                    .rounded(px(6.0))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .gap(px(1.0 * z))
-                            .child(div().text_size(px(13.0 * z)).text_color(p.text).child(name))
-                            .child(div().text_size(px(11.0 * z)).text_color(p.text_tertiary).child(folder)),
-                    )
-                    .child(
-                        div()
-                            .id(ElementId::Name(format!("rc-remove-{i}").into()))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(24.0 * z))
-                            .h(px(24.0 * z))
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(p.border)
-                            .bg(p.hover)
-                            .text_size(px(13.0 * z))
-                            .text_color(p.text_secondary)
-                            .cursor_pointer()
-                            .tab_index(0)
-                            .focus_visible(move |s| s.border_color(p.accent))
-                            .child("×")
-                            .on_click(on_remove),
-                    )
-                    .into_any_element()
-            })
-            .collect();
+        let preview_card = self.preview_card(z, p, cx);
+        let options_card = self.options_card(z, p, cx);
 
-        let empty_border = p.border;
-        let drop_accent = p.accent;
-        let files_card = v_flex()
-            .w_full()
-            .rounded(px(layout::RADIUS))
-            .border_1()
-            .border_color(empty_border)
-            .drag_over::<ExternalPaths>(move |st, _, _, _| st.border_color(drop_accent))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.add_paths(paths.paths().to_vec(), cx)))
-            .bg(p.card_bg)
-            .p(px(6.0 * z))
-            .when(self.files.is_empty(), |d| {
-                d.h(px(layout::EMPTY_H * z)).items_center().justify_center().child(
-                    div()
-                        .text_size(px(12.5 * z))
-                        .text_color(p.text_secondary)
-                        .child("Drop files here, or use Add files."),
-                )
-            })
-            .when(!self.files.is_empty(), |d| {
-                d.child(v_flex().id("rc-files").w_full().max_h(px(layout::LIST_MAX_H * z)).overflow_y_scroll().children(file_rows))
-            });
-
-        let on_add = cx.listener(|this, _: &ClickEvent, _w, cx| this.add_files(cx));
-        let on_clear = cx.listener(|this, _: &ClickEvent, _w, cx| this.clear_files(cx));
-
-        let count_line = match visible.len() {
-            0 => "No files yet".to_string(),
-            1 => "1 file".to_string(),
-            n => format!("{n} files"),
-        };
-        let header = h_flex()
-            .w_full()
-            .items_center()
-            .gap(px(8.0 * z))
-            .child(div().text_size(px(18.0 * z)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("Convert"))
-            .child(div().text_size(px(11.5 * z)).text_color(p.text_secondary).child(count_line))
-            .child(div().flex_1())
-            .child(button("rc-add", "Add files", true, !self.busy, z, p, on_add))
-            .child(button("rc-clear", "Clear", false, !self.busy && !self.files.is_empty(), z, p, on_clear));
-
-        let options_panel = self.options_panel(z, p, cx);
-        let target_sections = self.targets_panel(z, p, cx);
-
-        let status: Option<AnyElement> = if let Some(err) = self.error.clone() {
-            Some(
-                v_flex()
-                    .w_full()
-                    .gap(px(1.0 * z))
-                    .children(err.lines().map(|l| div().text_size(px(11.5 * z)).text_color(p.danger).child(l.to_string())))
-                    .into_any_element(),
-            )
-        } else if !self.results.is_empty() {
-            Some(
-                v_flex()
-                    .w_full()
-                    .gap(px(1.0 * z))
-                    .children(self.results.iter().map(|l| div().text_size(px(11.5 * z)).text_color(p.text_secondary).child(l.clone())))
-                    .into_any_element(),
-            )
-        } else {
-            None
-        };
-
-        let column = v_flex()
-            .w_full()
-            .gap(px(layout::COLUMN_GAP * z))
-            .px(px(layout::PANE_PAD_X * z))
-            .pt(px(layout::PANE_PAD_Y * z))
-            .pb(px((layout::PANE_PAD_Y + 4.0) * z))
-            .child(header)
-            .child(files_card)
-            .children(options_panel)
-            .children(target_sections)
-            .children(status);
-        // every change of view or result fades the pane in, the way rustyfiles' dialogs do
-        let (pane_id, pane_anim) = self.pane_animation();
-        let column = column.with_animation(pane_id, pane_anim, move |el, t| el.opacity(t).mt(px(6.0 * (1.0 - t))));
-        let content = v_flex()
-            .id("rc-scroll")
+        let right = v_flex()
             .flex_1()
+            .h_full()
             .min_w(px(0.0))
             .min_h(px(0.0))
-            .overflow_y_scroll()
-            .rounded(px(layout::RADIUS))
-            .bg(p.content_bg)
-            .child(column);
+            .gap(px(layout::BODY_GAP * z))
+            .child(preview_card)
+            .children(options_card);
 
-        // the body, laid out like a rustyfiles window: sidebar at the left, the pane at the right
         let body = h_flex()
             .flex_1()
             .min_h(px(0.0))
             .w_full()
             .gap(px(layout::BODY_GAP * z))
             .p(px(layout::BODY_PAD * z))
-            .child(self.sidebar(z, p, cx))
-            .child(content);
+            .children(list_column)
+            .child(right);
 
+        // a drag over the window: the glow says the drop lands here
+        let drop_overlay: Option<AnyElement> = self.drag_hot.then(|| {
+            div()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .size_full()
+                .rounded(px(layout::RADIUS + 2.0))
+                .border_2()
+                .border_color(p.accent)
+                .bg(Hsla { a: 0.07, ..p.accent })
+                .flex()
+                .items_center()
+                .justify_center()
+                .with_animation(
+                    ElementId::Name("rc-drop-in".into()),
+                    Animation::new(Duration::from_millis(layout::FADE_MS)).with_easing(ease_out_quint()),
+                    move |el, t| el.opacity(t).border_2().border_color(p.accent).mt(px(0.0)).pb(px((1.0 - t) * 6.0)),
+                )
+                .child(div().text_size(px(14.0 * z)).font_weight(FontWeight::SEMIBOLD).text_color(p.accent).child("Drop to add files"))
+                .into_any_element()
+        });
+
+        let titlebar_bg = self.titlebar_bg();
+        let bar_fg = p.text_secondary;
         div()
             .relative()
             .size_full()
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.add_paths(paths.paths().to_vec(), cx)))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.drag_hot = false;
+                this.add_paths(paths.paths().to_vec(), cx)
+            }))
+            .on_action(cx.listener(|this, _: &ConvertSelected, window, cx| this.convert_selected(window, cx)))
             .child(
                 v_flex()
+                    .id(ElementId::Name("rc-root".into()))
                     .size_full()
                     .bg(p.window_bg)
                     .text_color(p.text)
                     .track_focus(&self.focus)
+                    .on_drag_move::<ExternalPaths>(cx.listener(|this, ev: &DragMoveEvent<ExternalPaths>, _window, cx| {
+                        let hot = ev.bounds.contains(&ev.event.position);
+                        this.note_drag(hot, cx);
+                    }))
                     .child(
                         TitleBar::new().bg(titlebar_bg).child(
                             h_flex()
@@ -1023,5 +1460,6 @@ impl Render for Converter {
                     )
                     .child(body),
             )
+            .children(drop_overlay)
     }
 }

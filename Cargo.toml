@@ -28,9 +28,7 @@ path = "src/main.rs"
 [dependencies]
 rc-core = { path = "crates/rc-core" }
 anyhow = "1"
-# the rustyfiles mark in the sidebar is an SVG drawn once (same renderer rustyfiles uses)
-resvg = "0.51"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "qoi"] }
 serde.workspace = true
 serde_json.workspace = true
 # rustyfiles' converter and its Windows layer (MIT): video through Media Foundation, M4A through

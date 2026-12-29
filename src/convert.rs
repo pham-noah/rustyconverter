@@ -28,11 +28,6 @@ pub fn targets_for(paths: &[PathBuf]) -> Vec<Target> {
     rc_core::targets_for_caps(paths, caps())
 }
 
-/// The selection split into its families, with what this PC offers.
-pub fn families(paths: &[PathBuf]) -> Vec<rc_core::FamilyTargets> {
-    rc_core::families_caps(paths, caps())
-}
-
 /// Converts one file to one target, on the right layer: pictures, M4A and video through Windows'
 /// codecs and encoders, everything else through the pure core.
 pub fn convert(source: &Path, target: Target, options: &Options) -> Result<Converted> {
