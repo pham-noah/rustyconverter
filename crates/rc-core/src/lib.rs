@@ -4,27 +4,44 @@
 //!
 //! The format tables, the encoders and the writing of results are rustyfiles' own `rf-convert`
 //! crate (MIT), the same converter its right-click menu and convert command use. What lives here
-//! is the selection policy: a whole selection converts together, so every file in it must be in
-//! one family, and a target every file already is gets left out.
+//! is the selection policy: a selection is grouped by family (pictures, video, text, tables,
+//! sound, archives), and each group is offered what its files can become together.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use rf_convert::audio::{self, AudioReader, PcmSink};
+use rf_convert::video::{self, VideoTarget};
 use rf_convert::{
-    AudioFormat, AudioOptions, DocFormat, Picture, PictureFormat, PictureOptions, TableFormat, TableOptions, TextFormat,
+    AudioFormat, AudioOptions, DocFormat, Picture, PictureFormat, PictureOptions, TableFormat, TableOptions, TextFormat, VideoOptions,
 };
 
 pub const ID: &str = "rustyconverter";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The audio formats the converter can write on its own. M4A is left out: its encoder is Windows'
-/// Media Foundation, which lives in `rf-win` and is not carried here yet.
+/// The audio formats the pure core writes on its own. M4A is written by Windows' Media Foundation
+/// encoder (`rf-win`), which the window and command line carry; it is offered when the platform
+/// says so.
 pub const AUDIO_TARGETS: [AudioFormat; 3] = [AudioFormat::Mp3, AudioFormat::Flac, AudioFormat::Wav];
 
+/// What the machine offers that the pure core cannot know: the video encoders Media Foundation
+/// reports (H.264 is always there), and whether Windows' AAC encoder can write M4A.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Caps {
+    pub video: video::Encoders,
+    pub m4a: bool,
+}
+
+impl Caps {
+    /// What a Windows PC offers: AAC for M4A, and the encoders the caller found for video.
+    pub fn windows(encoders: video::Encoders) -> Self {
+        Caps { video: encoders, m4a: true }
+    }
+}
+
 /// One format a selection can become. The family is part of the target because the same word
-/// (`md`, `txt`, `html`) means a text conversion for one source and a document conversion for
-/// another.
+/// (`md`, `txt`, `html`, `m4a`, `mp3`, `gif`, `png`, `jpg`) means a different conversion for
+/// different sources.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     Picture(PictureFormat),
@@ -32,6 +49,8 @@ pub enum Target {
     Table(TableFormat),
     Audio(AudioFormat),
     Document(DocFormat),
+    Video(VideoTarget),
+    Archive(rf_archive::Format),
 }
 
 impl Target {
@@ -43,6 +62,8 @@ impl Target {
             Target::Table(f) => f.ext(),
             Target::Audio(f) => f.ext(),
             Target::Document(f) => f.ext(),
+            Target::Video(f) => f.ext(),
+            Target::Archive(f) => f.extension(),
         }
     }
 
@@ -54,8 +75,55 @@ impl Target {
             Target::Table(f) => f.label(),
             Target::Audio(f) => f.label(),
             Target::Document(f) => f.label(),
+            Target::Video(f) => f.label(),
+            Target::Archive(f) => archive_label(f),
         }
     }
+}
+
+fn archive_label(f: rf_archive::Format) -> &'static str {
+    match f {
+        rf_archive::Format::Zip => "ZIP",
+        rf_archive::Format::SevenZ => "7Z",
+        rf_archive::Format::TarZst => "TAR.ZST",
+        rf_archive::Format::Tar => "TAR",
+        rf_archive::Format::TarGz => "TAR.GZ",
+    }
+}
+
+/// The groups a selection is split into: one family of files, its targets, and the files that go
+/// with them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Family {
+    Pictures,
+    Video,
+    Text,
+    Tables,
+    Sound,
+    Archives,
+}
+
+impl Family {
+    /// The heading the window puts over a family's formats.
+    pub fn label(self) -> &'static str {
+        match self {
+            Family::Pictures => "Pictures",
+            Family::Video => "Video",
+            Family::Text => "Text",
+            Family::Tables => "Tables",
+            Family::Sound => "Sound",
+            Family::Archives => "Archives",
+        }
+    }
+}
+
+/// One family's part of a selection.
+#[derive(Clone, Debug)]
+pub struct FamilyTargets {
+    pub family: Family,
+    pub targets: Vec<Target>,
+    /// The selected files of this family; a click converts only these.
+    pub files: Vec<PathBuf>,
 }
 
 /// What one source's conversion produced.
@@ -66,9 +134,60 @@ pub struct Converted {
     pub notes: Vec<String>,
 }
 
-/// The targets for a selection. Empty when the files are mixed (one is no picture with the other
-/// pictures) or nothing is known to convert them.
+/// How the formats are written, family by family. The defaults are what a plain click does.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Options {
+    pub picture: PictureOptions,
+    pub audio: AudioOptions,
+    pub table: TableOptions,
+    pub video: VideoOptions,
+}
+
+/// The archive suffixes the converter takes as sources, as rustyfiles' file list does.
+const ARCHIVE_SUFFIXES: [&str; 18] =
+    [".zip", ".7z", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.zst", ".tzst", ".tar.bz2", ".tbz2", ".tbz", ".jar", ".apk", ".nupkg", ".vsix", ".rar", ".iso"];
+
+/// The archives the converter writes itself.
+const ARCHIVE_TARGETS: [rf_archive::Format; 3] = [rf_archive::Format::Zip, rf_archive::Format::SevenZ, rf_archive::Format::TarZst];
+
+fn lower_name(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
+
+/// Whether `path` is an archive: its name ends like one, or it is the first part of a split one.
+pub fn is_archive(path: &Path) -> bool {
+    let n = lower_name(path);
+    ARCHIVE_SUFFIXES.iter().any(|s| n.ends_with(s)) || rf_archive::is_numbered_tar_name(&n) || (n.ends_with(".001") && rf_archive::is_supported(path))
+}
+
+/// The family a single file belongs to, by its extension alone.
+pub fn family_of(path: &Path) -> Option<Family> {
+    let ext = rf_convert::ext_of(path);
+    if rf_convert::is_picture(&ext) {
+        Some(Family::Pictures)
+    } else if video::is_video(&ext) {
+        Some(Family::Video)
+    } else if TextFormat::of_ext(&ext).is_some() || rf_convert::is_document_source(&ext) {
+        Some(Family::Text)
+    } else if TableFormat::reads(&ext) {
+        Some(Family::Tables)
+    } else if rf_convert::is_audio(&ext) {
+        Some(Family::Sound)
+    } else if is_archive(path) {
+        Some(Family::Archives)
+    } else {
+        None
+    }
+}
+
+/// The targets for a selection of one family. Empty when the files are mixed (one is no picture
+/// with the other pictures) or nothing is known to convert them.
 pub fn targets_for(paths: &[PathBuf]) -> Vec<Target> {
+    targets_for_caps(paths, Caps::default())
+}
+
+/// [`targets_for`] with what the machine offers (an AAC encoder, video encoders).
+pub fn targets_for_caps(paths: &[PathBuf], caps: Caps) -> Vec<Target> {
     if paths.is_empty() {
         return Vec::new();
     }
@@ -79,6 +198,12 @@ pub fn targets_for(paths: &[PathBuf]) -> Vec<Target> {
     let pictures = rf_convert::picture_targets(refs.iter().copied());
     if !pictures.is_empty() {
         return pictures.into_iter().map(Target::Picture).collect();
+    }
+
+    // Video: only when every file is a video and the PC has the encoders the targets need.
+    let videos = video::video_targets(refs.iter().copied(), caps.video);
+    if !videos.is_empty() {
+        return videos.into_iter().map(Target::Video).collect();
     }
 
     // Text files and documents share txt, md and html: those files get the text rows and the two
@@ -104,38 +229,97 @@ pub fn targets_for(paths: &[PathBuf]) -> Vec<Target> {
         return tables.into_iter().map(Target::Table).collect();
     }
 
-    let sounds: Vec<AudioFormat> =
-        rf_convert::audio_targets(refs.iter().copied()).into_iter().filter(|f| AUDIO_TARGETS.contains(f)).collect();
+    let sounds: Vec<AudioFormat> = rf_convert::audio_targets(refs.iter().copied())
+        .into_iter()
+        .filter(|f| AUDIO_TARGETS.contains(f) || (*f == AudioFormat::M4a && caps.m4a))
+        .collect();
     if !sounds.is_empty() {
         return sounds.into_iter().map(Target::Audio).collect();
+    }
+
+    let archives: Vec<rf_archive::Format> = archive_targets(paths);
+    if !archives.is_empty() {
+        return archives.into_iter().map(Target::Archive).collect();
     }
     Vec::new()
 }
 
-/// Converts one file to one target. The result is written beside the source and never replaces a
-/// file: a taken name gets ` (2)`, ` (3)` and so on.
+/// The archive formats a selection of archives can become: the three the converter writes, and
+/// never a format every file already is.
+fn archive_targets(paths: &[PathBuf]) -> Vec<rf_archive::Format> {
+    if paths.is_empty() || !paths.iter().all(|p| is_archive(p)) {
+        return Vec::new();
+    }
+    let is = |p: &Path, f: rf_archive::Format| lower_name(p).ends_with(&format!(".{}", f.extension()));
+    ARCHIVE_TARGETS.into_iter().filter(|&f| !paths.iter().all(|p| is(p, f))).collect()
+}
+
+/// The selection split into its families, in the order the families come up. A selection of one
+/// family gives one entry with exactly [`targets_for_caps`]'s targets; a mixed selection gives one
+/// entry per family, each with only that family's files.
+pub fn families_caps(paths: &[PathBuf], caps: Caps) -> Vec<FamilyTargets> {
+    let mut groups: Vec<(Family, Vec<PathBuf>)> = Vec::new();
+    for path in paths {
+        let Some(family) = family_of(path) else { continue };
+        match groups.iter_mut().find(|(f, _)| *f == family) {
+            Some((_, files)) => {
+                if !files.contains(path) {
+                    files.push(path.clone());
+                }
+            }
+            None => groups.push((family, vec![path.clone()])),
+        }
+    }
+    groups
+        .into_iter()
+        .filter_map(|(family, files)| {
+            let mut targets = targets_for_caps(&files, caps);
+            if targets.is_empty() && files.len() > 1 {
+                // text beside a document: what each file can become, in common
+                let mut common = targets_for_caps(std::slice::from_ref(&files[0]), caps);
+                for f in &files[1..] {
+                    let one = targets_for_caps(std::slice::from_ref(f), caps);
+                    common.retain(|t| one.contains(t));
+                }
+                targets = common;
+            }
+            (!targets.is_empty()).then_some(FamilyTargets { family, targets, files })
+        })
+        .collect()
+}
+
+/// Converts one file to one target with the usual options. The result is written beside the source
+/// and never replaces a file: a taken name gets ` (2)`, ` (3)` and so on.
 pub fn convert_file(source: &Path, target: Target) -> Result<Converted> {
+    convert_file_with(source, target, &Options::default())
+}
+
+/// [`convert_file`] with the options the person picked. Video targets and M4A are written by the
+/// platform layer (`rf-win`) the window and command line carry; this function refuses them.
+pub fn convert_file_with(source: &Path, target: Target, options: &Options) -> Result<Converted> {
     match target {
-        Target::Picture(format) => convert_picture(source, format),
+        Target::Picture(format) => convert_picture(source, format, &options.picture),
         Target::Text(format) => {
             let file = rf_convert::convert_text_file(source, format)?;
             Ok(Converted { files: vec![file], notes: Vec::new() })
         }
         Target::Table(format) => {
-            let files = rf_convert::convert_table_file(source, format, &TableOptions::default())?;
+            let files = rf_convert::convert_table_file(source, format, &options.table)?;
             Ok(Converted { files, notes: Vec::new() })
         }
-        Target::Audio(format) => convert_audio(source, format),
+        Target::Audio(format) => convert_audio(source, format, &options.audio),
         Target::Document(format) => {
             let done = rf_convert::convert_document_file(source, format)?;
             Ok(Converted { files: done.files, notes: done.notes })
         }
+        Target::Video(_) => Err(anyhow!("video is converted by Windows' Media Foundation, which the core does not carry")),
+        Target::Archive(format) => convert_archive(source, format),
     }
 }
 
 /// Decodes with the `image` crate (rustyfiles asks Windows' codecs through `rf-win`), then hands
 /// the pixels to rustyfiles' encoder so the output matches what rustyfiles itself would write.
-fn convert_picture(source: &Path, format: PictureFormat) -> Result<Converted> {
+fn convert_picture(source: &Path, format: PictureFormat, options: &PictureOptions) -> Result<Converted> {
     let opened = image::ImageReader::open(source)
         .with_context(|| format!("{} cannot be opened", source.display()))?
         .with_guessed_format()
@@ -146,7 +330,7 @@ fn convert_picture(source: &Path, format: PictureFormat) -> Result<Converted> {
     let bytes = rf_convert::encode_picture(
         Picture { width, height, rgba: rgba.as_raw() },
         format,
-        &PictureOptions::default(),
+        options,
     )
     .with_context(|| format!("{} cannot be written as {}", source.display(), format.label()))?;
     let dir = source.parent().ok_or_else(|| anyhow!("{} has no folder", source.display()))?;
@@ -155,15 +339,14 @@ fn convert_picture(source: &Path, format: PictureFormat) -> Result<Converted> {
     Ok(Converted { files: vec![path], notes: Vec::new() })
 }
 
-fn convert_audio(source: &Path, format: AudioFormat) -> Result<Converted> {
+fn convert_audio(source: &Path, format: AudioFormat, options: &AudioOptions) -> Result<Converted> {
     ensure!(
         format != AudioFormat::M4a,
-        "M4A is written by Windows' encoder, which RustyConverter does not carry yet"
+        "M4A is written by Windows' encoder, which the core does not carry"
     );
     let reader = AudioReader::open(source)?;
-    let options = AudioOptions::default();
-    let (rate, channels) = audio::plain_output(reader.sample_rate, reader.channels, format, &options);
-    let bits = audio::output_bits(&options, reader.bits_per_sample);
+    let (rate, channels) = audio::plain_output(reader.sample_rate, reader.channels, format, options);
+    let bits = audio::output_bits(options, reader.bits_per_sample);
     let dir = source.parent().ok_or_else(|| anyhow!("{} has no folder", source.display()))?;
     let name = rf_convert::target_name(source, format.ext());
     let (file, path) = audio::create_new_in(dir, &name)?;
@@ -191,6 +374,17 @@ fn convert_audio(source: &Path, format: AudioFormat) -> Result<Converted> {
             Err(e)
         }
     }
+}
+
+/// Archives into another archive: the members go straight from the old archive's reader into the
+/// new one and land beside the source.
+fn convert_archive(source: &Path, format: rf_archive::Format) -> Result<Converted> {
+    let made = rf_archive::convert(source, format, 5, &mut |_| {}, &|| false)?;
+    let mut notes = Vec::new();
+    if made.links_left_out > 0 {
+        notes.push(format!("{} links could not be carried into the new archive", made.links_left_out));
+    }
+    Ok(Converted { files: vec![made.path], notes })
 }
 
 #[cfg(test)]
@@ -249,18 +443,81 @@ mod tests {
 
     #[test]
     fn sound_offers_the_formats_the_converter_writes_itself() {
-        // M4A is Windows' encoder in rustyfiles; this converter does not offer it
+        // M4A is Windows' encoder; the pure core does not offer it
         assert_eq!(
             targets_for(&paths(&["song.mp3"])),
             vec![Target::Audio(AudioFormat::Flac), Target::Audio(AudioFormat::Wav)]
         );
         assert_eq!(targets_for(&paths(&["song.wav"])), vec![Target::Audio(AudioFormat::Mp3), Target::Audio(AudioFormat::Flac)]);
+        // on Windows M4A sits beside them, in rf-convert's order (MP3, FLAC, M4A)
+        assert_eq!(
+            targets_for_caps(&paths(&["song.wav"]), Caps::windows(Default::default())),
+            vec![Target::Audio(AudioFormat::Mp3), Target::Audio(AudioFormat::Flac), Target::Audio(AudioFormat::M4a)]
+        );
+    }
+
+    #[test]
+    fn video_is_offered_only_with_the_encoders_the_pc_has() {
+        let best = Caps { video: video::Encoders { hevc: true, av1: true }, m4a: true };
+        let targets = targets_for_caps(&paths(&["clip.mkv"]), best);
+        assert!(targets.contains(&Target::Video(VideoTarget::Mp4H264)));
+        assert!(targets.contains(&Target::Video(VideoTarget::Mp4Hevc)));
+        assert!(targets.contains(&Target::Video(VideoTarget::Mp4Av1)));
+        assert!(targets.contains(&Target::Video(VideoTarget::M4a)));
+        assert!(targets.contains(&Target::Video(VideoTarget::Gif)));
+        assert!(targets.contains(&Target::Video(VideoTarget::FrameJpeg)));
+        // with no HEVC or AV1 encoder only H.264 is offered
+        let plain = targets_for_caps(&paths(&["clip.mkv"]), Caps::windows(Default::default()));
+        assert!(plain.contains(&Target::Video(VideoTarget::Mp4H264)));
+        assert!(!plain.contains(&Target::Video(VideoTarget::Mp4Hevc)));
+        assert!(!plain.contains(&Target::Video(VideoTarget::Mp4Av1)));
+        // the plain core assumes the base Windows encoders: H.264 only, no extra hardware encoders
+        let base = targets_for(&paths(&["clip.mkv"]));
+        assert!(base.contains(&Target::Video(VideoTarget::Mp4H264)));
+        assert!(!base.contains(&Target::Video(VideoTarget::Mp4Hevc)));
+        // a video beside a picture is not a video selection
+        assert!(targets_for_caps(&paths(&["clip.mkv", "a.png"]), best).iter().all(|t| matches!(t, Target::Picture(_))));
+    }
+
+    #[test]
+    fn archives_offer_the_other_archive_formats() {
+        assert_eq!(
+            targets_for(&paths(&["pack.zip"])),
+            vec![Target::Archive(rf_archive::Format::SevenZ), Target::Archive(rf_archive::Format::TarZst)]
+        );
+        assert_eq!(
+            targets_for(&paths(&["pack.7z", "old.rar"])),
+            vec![
+                Target::Archive(rf_archive::Format::Zip),
+                Target::Archive(rf_archive::Format::SevenZ),
+                Target::Archive(rf_archive::Format::TarZst),
+            ]
+        );
+        assert!(targets_for(&paths(&["pack.zip", "notes.txt"])).is_empty());
+    }
+
+    #[test]
+    fn a_mixed_selection_is_split_into_its_families() {
+        let mixed = paths(&["a.png", "tone.wav", "b.jpg", "notes.txt"]);
+        let fams = families_caps(&mixed, Caps::default());
+        let names: Vec<Family> = fams.iter().map(|f| f.family).collect();
+        assert_eq!(names, vec![Family::Pictures, Family::Sound, Family::Text]);
+        assert_eq!(fams[0].files, paths(&["a.png", "b.jpg"]));
+        assert!(fams[0].targets.contains(&Target::Picture(PictureFormat::Png)), "b.jpg makes PNG an offer");
+        assert!(fams[1].targets.contains(&Target::Audio(AudioFormat::Mp3)));
+        assert_eq!(fams[2].files, paths(&["notes.txt"]));
+        // one family: exactly what targets_for says
+        let fams = families_caps(&paths(&["a.png", "b.jpg"]), Caps::default());
+        assert_eq!(fams.len(), 1);
+        assert_eq!(fams[0].targets, targets_for(&paths(&["a.png", "b.jpg"])));
+        // an unknown file is left out, not offered
+        assert!(families_caps(&paths(&["archive.xyz"]), Caps::default()).is_empty());
     }
 
     #[test]
     fn nothing_known_gives_no_targets() {
         assert!(targets_for(&[]).is_empty());
-        assert!(targets_for(&paths(&["archive.zip"])).is_empty());
+        assert!(targets_for(&paths(&["notes.xyz"])).is_empty());
     }
 
     #[test]
@@ -278,6 +535,18 @@ mod tests {
         // a second time never replaces the first result
         let again = convert_file(&src, Target::Picture(PictureFormat::Jpeg)).unwrap();
         assert_ne!(again.files[0], done.files[0]);
+    }
+
+    #[test]
+    fn picture_options_reach_the_encoder() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("big.png");
+        let img = image::RgbaImage::from_pixel(40, 20, image::Rgba([10, 120, 200, 255]));
+        img.save(&src).unwrap();
+        let options = Options { picture: PictureOptions { quality: 40, max_side: Some(10), ..PictureOptions::default() }, ..Options::default() };
+        let done = convert_file_with(&src, Target::Picture(PictureFormat::Jpeg), &options).unwrap();
+        let out = image::open(&done.files[0]).unwrap();
+        assert_eq!((out.width(), out.height()), (10, 5), "the long side is 10 and the shape is kept");
     }
 
     #[test]
@@ -299,6 +568,20 @@ mod tests {
         assert_eq!(done.files.len(), 1);
         let text = std::fs::read_to_string(&done.files[0]).unwrap();
         assert!(text.contains("\"name\"") && text.contains("notes"));
+    }
+
+    #[test]
+    fn table_options_change_the_separator_and_the_json_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("data.csv");
+        std::fs::write(&src, "name,size\nnotes,12\n").unwrap();
+        let options = Options { table: TableOptions { semicolon: true, compact_json: true }, ..Options::default() };
+        let csv = convert_file_with(&src, Target::Table(TableFormat::Csv), &options).unwrap();
+        let csv_text = std::fs::read_to_string(&csv.files[0]).unwrap();
+        assert!(csv_text.contains("name;size"), "the separator asked for: {csv_text}");
+        let json = convert_file_with(&src, Target::Table(TableFormat::Json), &options).unwrap();
+        let json_text = std::fs::read_to_string(&json.files[0]).unwrap();
+        assert!(!json_text.trim_end().contains('\n'), "compact JSON is one line");
     }
 
     #[test]
@@ -324,6 +607,28 @@ mod tests {
     }
 
     #[test]
+    fn audio_bitrate_reaches_the_encoder() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("tone.wav");
+        let file = std::fs::File::create(&src).unwrap();
+        let mut sink: Box<dyn PcmSink> = Box::new(audio::WavSink::new(std::io::BufWriter::new(file), 44_100, 2, 16).unwrap());
+        let frames: Vec<f32> = (0..44100)
+            .flat_map(|i| {
+                let v = (i as f32 * 440.0 * std::f32::consts::TAU / 44_100.0).sin() * 0.25;
+                [v, v]
+            })
+            .collect();
+        sink.write(&frames).unwrap();
+        sink.finish().unwrap();
+        let slow = Options { audio: AudioOptions { bitrate_kbps: 96, ..AudioOptions::default() }, ..Options::default() };
+        let fast = Options { audio: AudioOptions { bitrate_kbps: 320, ..AudioOptions::default() }, ..Options::default() };
+        let a = convert_file_with(&src, Target::Audio(AudioFormat::Mp3), &slow).unwrap();
+        let b = convert_file_with(&src, Target::Audio(AudioFormat::Mp3), &fast).unwrap();
+        let (la, lb) = (std::fs::metadata(&a.files[0]).unwrap().len(), std::fs::metadata(&b.files[0]).unwrap().len());
+        assert!(lb > la, "320 kbps writes more than 96: {la} vs {lb}");
+    }
+
+    #[test]
     fn a_note_becomes_a_pdf() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("note.md");
@@ -332,5 +637,79 @@ mod tests {
         assert_eq!(done.files.len(), 1);
         let bytes = std::fs::read(&done.files[0]).unwrap();
         assert!(bytes.starts_with(b"%PDF"));
+    }
+
+    /// A tiny valid ZIP (one stored member) so the archive test needs nothing outside the crate.
+    fn write_zip(path: &Path, name: &str, data: &[u8]) {
+        let crc = crc32(data);
+        let mut out = Vec::new();
+        let u16le = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_le_bytes());
+        let u32le = |v: &mut Vec<u8>, x: u32| v.extend_from_slice(&x.to_le_bytes());
+        // local header
+        u32le(&mut out, 0x0403_4b50);
+        u16le(&mut out, 20);
+        u16le(&mut out, 0);
+        u16le(&mut out, 0);
+        u16le(&mut out, 0);
+        u16le(&mut out, 0x0021);
+        u32le(&mut out, crc);
+        u32le(&mut out, data.len() as u32);
+        u32le(&mut out, data.len() as u32);
+        u16le(&mut out, name.len() as u16);
+        u16le(&mut out, 0);
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+        let cd_offset = out.len();
+        // central directory
+        u32le(&mut out, 0x0201_4b50);
+        u16le(&mut out, 20);
+        u16le(&mut out, 20);
+        u16le(&mut out, 0);
+        u16le(&mut out, 0);
+        u16le(&mut out, 0);
+        u16le(&mut out, 0x0021);
+        u32le(&mut out, crc);
+        u32le(&mut out, data.len() as u32);
+        u32le(&mut out, data.len() as u32);
+        u16le(&mut out, name.len() as u16);
+        u16le(&mut out, 0);
+        u16le(&mut out, 0);
+        u16le(&mut out, 0);
+        u16le(&mut out, 0);
+        u32le(&mut out, 0);
+        u32le(&mut out, 0);
+        out.extend_from_slice(name.as_bytes());
+        let cd_size = out.len() - cd_offset;
+        // end of central directory
+        u32le(&mut out, 0x0605_4b50);
+        u16le(&mut out, 0);
+        u16le(&mut out, 0);
+        u16le(&mut out, 1);
+        u16le(&mut out, 1);
+        u32le(&mut out, cd_size as u32);
+        u32le(&mut out, cd_offset as u32);
+        u16le(&mut out, 0);
+        std::fs::write(path, out).unwrap();
+    }
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            }
+        }
+        !crc
+    }
+
+    #[test]
+    fn an_archive_becomes_another_archive_beside_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("pack.zip");
+        write_zip(&zip, "hello.txt", b"hello from inside");
+        let done = convert_file(&zip, Target::Archive(rf_archive::Format::SevenZ)).unwrap();
+        assert_eq!(done.files, vec![dir.path().join("pack.7z")]);
+        assert!(std::fs::metadata(&done.files[0]).unwrap().len() > 32);
     }
 }

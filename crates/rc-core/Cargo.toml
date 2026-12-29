@@ -11,6 +11,8 @@ description = "RustyConverter's conversion core: which files turn into what, and
 anyhow = "1"
 # rustyfiles' own converter (MIT): the format tables, the encoders and the writing of results.
 rf-convert = { git = "https://github.com/gelenmedya/rustyfiles", rev = "0be590a9050b28c3f5d4b36bb93ce157e88df7b4" }
+# rustyfiles' archive engine (MIT): archive into archive, the same conversion its converter does.
+rf-archive = { git = "https://github.com/gelenmedya/rustyfiles", rev = "0be590a9050b28c3f5d4b36bb93ce157e88df7b4" }
 # picture decoding: the platform does it in rustyfiles; here the pure-Rust decoder
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "qoi"] }
 

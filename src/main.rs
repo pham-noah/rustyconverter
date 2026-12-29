@@ -4,6 +4,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod brand;
+mod convert;
 mod glass;
 mod look;
 mod palette;
@@ -12,6 +14,10 @@ use std::path::PathBuf;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // The video helper comes first: its stdout is a protocol for the parent, not a console.
+    if convert::is_video_helper(args.first().map(String::as_str)) {
+        std::process::exit(convert::run_video_helper(&args[1..]));
+    }
     // Unknown arguments are ignored on purpose: a later rustyfiles may hand an add-on more than it
     // knows today (`--theme`, `--lang`, `--parent` and others arrive this way), and a direct
     // shortcut launch passes none.
@@ -63,8 +69,9 @@ fn print_help() {
 
   rustyconverter                          open the window
   rustyconverter --to <format> <files>    convert the files beside themselves, one format for all
-                                          of them (jpg, png, webp, mp3, flac, wav, md, pdf, docx,
-                                          xlsx, csv, json ...)
+                                          of them (jpg, png, webp, heic ...; mp3, m4a, flac, wav;
+                                          mp4, mkv, gif; md, pdf, docx, xlsx, csv, json; zip, 7z,
+                                          tar.zst ...)
   rustyconverter --version                print the version
   rustyconverter --help                   this text",
         rc_core::VERSION
@@ -80,7 +87,7 @@ fn run_cli(files: &[PathBuf], to: &str) -> i32 {
     }
     let mut code = 0;
     for file in files {
-        let targets = rc_core::targets_for(std::slice::from_ref(file));
+        let targets = convert::targets_for(std::slice::from_ref(file));
         let want = to.trim().trim_start_matches('.').to_ascii_lowercase();
         let Some(target) = targets.iter().find(|t| t.ext() == want || t.label().eq_ignore_ascii_case(&want)).copied() else {
             let offered: Vec<&str> = targets.iter().map(|t| t.ext()).collect();
@@ -92,7 +99,7 @@ fn run_cli(files: &[PathBuf], to: &str) -> i32 {
             code = 1;
             continue;
         };
-        match rc_core::convert_file(file, target) {
+        match convert::convert(file, target, &rc_core::Options::default()) {
             Ok(done) => {
                 for made in &done.files {
                     println!("{} -> {}", file.display(), made.display());

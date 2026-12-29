@@ -1,8 +1,8 @@
 # RustyConverter
 
 A file converter for Windows and a [RustyFiles](https://github.com/gelenmedya/rustyfiles) add-on.
-Pick files, pick a format, press once. The result lands beside the source and never replaces a
-file: a taken name gets ` (2)`, ` (3)` and so on.
+Drop files on the window or pick them, pick a format, press once. The result lands beside the
+source and never replaces a file: a taken name gets ` (2)`, ` (3)` and so on.
 
 It wears RustyFiles' own converter (`rf-convert`, MIT) and its HyperGlass window, and follows
 RustyFiles' appearance file (`look.json`) and the `--theme` and `--lang` arguments the add-on
@@ -12,14 +12,30 @@ store passes.
 
 | Family | From | To |
 |---|---|---|
-| Pictures | PNG, JPEG, WebP, GIF, BMP, TIFF, ICO, QOI (and any other the decoder reads) | JPEG, PNG, WebP, AVIF, JPEG XL, TIFF, BMP, GIF, ICO, QOI |
-| Sound | MP3, AAC/M4A, ALAC, FLAC, WAV, AIFF, Ogg Vorbis, Opus | MP3, FLAC, WAV |
+| Pictures | PNG, JPEG, WebP, GIF, BMP, TIFF, ICO, QOI, HEIC/HEIF, AVIF, camera RAW (NEF, CR2, ARW ...) and more | JPEG, PNG, WebP, AVIF, JPEG XL, TIFF, BMP, GIF, ICO, QOI |
+| Video | MP4, M4V, MOV, MKV, AVI, WMV, WebM, MPG, M2TS, MTS, MXF ... | MP4 (H.264; HEVC and AV1 where the PC's encoder has them), MP3, AAC (M4A), WAV, GIF, one frame as PNG or JPEG |
+| Sound | MP3, AAC/M4A, ALAC, FLAC, WAV, AIFF, Ogg Vorbis, Opus | MP3, AAC (M4A), FLAC, WAV |
 | Text | TXT, Markdown, HTML | TXT, Markdown, HTML, PDF, DOCX |
 | Documents | DOCX, EPUB, ODT | PDF, TXT, Markdown, HTML |
 | Tables | CSV, TSV, XLSX, ODS, JSON | CSV, TSV, XLSX, ODS, JSON, HTML, Markdown |
+| Archives | ZIP, 7Z, RAR, TAR, TAR.GZ, TAR.XZ, TAR.ZST, TAR.BZ2, ISO and the rest ZIP or 7z reads | ZIP, 7Z, TAR.ZST |
 
-Not carried yet: video (Windows Media Foundation), M4A/AAC output, HEIC and camera RAW decoding,
-and archive-to-archive conversion.
+Pictures decode through the pure-Rust decoder first and Windows' own codecs for HEIC, AVIF and
+camera RAW. M4A and video use Windows' encoders (Media Foundation), the same ones RustyFiles'
+converter calls. A video conversion runs in a helper process, so a codec that crashes takes the
+one file down and not the window.
+
+## Options
+
+The options that matter for the files you picked show up under the list:
+
+- Pictures: quality (75 to 100) and the largest side (original, 1280, 1920, 2560, 3840).
+- Sound and video: bitrate for MP3 and M4A (128, 192, 256, 320 kbps).
+- Video: quality and resolution (original, 1080p, 720p, 480p).
+- Tables: comma or semicolon as the CSV separator, and indented or one-line JSON.
+
+A mixed selection shows one set of formats per kind of file. Clicking a format converts the files
+of that kind and leaves the others alone.
 
 ## Install
 
@@ -43,9 +59,12 @@ rustyconverter --help                   this text
 ```
 cargo test
 cargo build --release -p rustyconverter
+python tools/make_icon.py
 ```
 
 Rust 1.85 or newer. The first build fetches the GPUI fork and the converter crate from git.
+`tools/make_icon.py` redraws `assets/rustyconverter-256.png` and `assets/rustyconverter.ico` from
+one set of shapes (needs Pillow).
 
 ## Licence
 
