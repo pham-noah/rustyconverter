@@ -15,6 +15,7 @@ use gpui_kit::*;
 use rc_core::{Family, Options, Target};
 
 use crate::convert;
+use crate::defaults::{self, Defaults, Rows};
 use crate::glass::{self, Glass, Poll};
 use crate::look::{self, Look, Watch};
 use crate::palette::Palette;
@@ -557,6 +558,9 @@ pub struct Converter {
     land_seq: u32,
     /// Bumped whenever what is on screen changes; the cards fade in each time.
     view_seq: u32,
+    /// The format and the rows chosen last, kept across windows like rustyfiles' convert
+    /// defaults.
+    defaults: Defaults,
 }
 
 impl Converter {
@@ -610,7 +614,10 @@ impl Converter {
             land: None,
             land_seq: 0,
             view_seq: 0,
+            defaults: defaults::load(),
         };
+        let mut this = this;
+        this.apply_defaults();
         // look.json is followed while the window is open; the file is small and this costs nothing
         cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_millis(1200)).await;
@@ -747,6 +754,7 @@ impl Converter {
         if self.selected.is_none() && !self.files.is_empty() {
             self.selected = Some(0);
             self.reload_preview();
+            self.apply_defaults();
         }
         self.results.clear();
         self.error = None;
@@ -786,6 +794,7 @@ impl Converter {
         self.error = None;
         self.view_seq = self.view_seq.wrapping_add(1);
         self.reload_preview();
+        self.apply_defaults();
         cx.notify();
     }
 
@@ -854,7 +863,10 @@ impl Converter {
     fn pick_target(&mut self, target: Target, cx: &mut Context<Self>) {
         self.picked = Some(target);
         self.error = None;
-        cx.notify();
+        if let Some(rows) = self.defaults.rows.get(target.label()).copied() {
+            rows.apply(target, &mut self.options);
+        }
+        self.keep_choice(cx);
     }
 
     /// A drag is moving over the window (or has left it): keep the glow in step, and bring up a
@@ -901,22 +913,59 @@ impl Converter {
         }
     }
 
-    /// What the action bar will do: the picked format or the first offered one.
+    /// What the action bar will do: the picked format, else the one used last if this file can
+    /// still take it, else the first offered one.
     fn effective_target(&self) -> Option<Target> {
         let targets = self.targets();
         match self.picked {
             Some(p) if targets.contains(&p) => Some(p),
-            _ => targets.first().copied(),
+            _ => targets
+                .iter()
+                .copied()
+                .find(|t| Some(t.label()) == self.defaults.last.as_deref())
+                .or_else(|| targets.first().copied()),
         }
+    }
+
+    /// Puts the kept rows of the effective format back into the options.
+    fn apply_defaults(&mut self) {
+        let Some(target) = self.effective_target() else { return };
+        if let Some(rows) = self.defaults.rows.get(target.label()).copied() {
+            rows.apply(target, &mut self.options);
+        }
+    }
+
+    /// Remembers the format and the rows the window is on now, the way a kept default works in
+    /// rustyfiles: the next window opens on them and a plain Enter uses them.
+    fn keep_choice(&mut self, cx: &mut Context<Self>) {
+        if let Some(target) = self.effective_target() {
+            self.defaults.last = Some(target.label().to_string());
+            self.defaults.rows.insert(target.label().to_string(), Rows::capture(target, &self.options));
+            self.defaults.save();
+        }
+        cx.notify();
+    }
+
+    /// Every file in the list that can become `target`: a plain Convert takes them all at once,
+    /// as one slice of rustyfiles' convert ring does for the selection.
+    fn batch_for(&self, target: Target) -> Vec<PathBuf> {
+        self.files
+            .iter()
+            .filter(|f| convert::targets_for(std::slice::from_ref(*f)).contains(&target))
+            .cloned()
+            .collect()
     }
 
     fn convert_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
-        let (Some(index), Some(target)) = (self.selected, self.effective_target()) else { return };
-        let Some(file) = self.files.get(index).cloned() else { return };
-        self.start_convert(vec![file], target, window, cx);
+        let Some(target) = self.effective_target() else { return };
+        let files = self.batch_for(target);
+        if files.is_empty() {
+            return;
+        }
+        self.start_convert(files, target, window, cx);
     }
 
     fn start_convert(&mut self, files: Vec<PathBuf>, target: Target, window: &mut Window, cx: &mut Context<Self>) {
@@ -961,7 +1010,7 @@ impl Converter {
                 .map(|&q| {
                     chip(format!("rc-quality-{q}"), &q.to_string(), current == q, !self.busy, z, p, cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.options.picture.quality = q;
-                        cx.notify();
+                        this.keep_choice(cx);
                     }))
                 })
                 .collect();
@@ -973,7 +1022,7 @@ impl Converter {
                 .map(|&(side, label)| {
                     chip(format!("rc-side-{}", side.unwrap_or(0)), label, current == side, !self.busy, z, p, cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.options.picture.max_side = side;
-                        cx.notify();
+                        this.keep_choice(cx);
                     }))
                 })
                 .collect();
@@ -986,7 +1035,7 @@ impl Converter {
                 .map(|&kbps| {
                     chip(format!("rc-bitrate-{kbps}"), &format!("{kbps} kbps"), current == kbps, !self.busy, z, p, cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.options.audio.bitrate_kbps = kbps;
-                        cx.notify();
+                        this.keep_choice(cx);
                     }))
                 })
                 .collect();
@@ -1001,7 +1050,7 @@ impl Converter {
                 .map(|(i, &(q, label))| {
                     chip(format!("rc-vquality-{i}"), label, current == q, !self.busy, z, p, cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.options.video.quality = q;
-                        cx.notify();
+                        this.keep_choice(cx);
                     }))
                 })
                 .collect();
@@ -1013,7 +1062,7 @@ impl Converter {
                 .map(|&(side, label)| {
                     chip(format!("rc-vside-{}", side.unwrap_or(0)), label, current == side, !self.busy, z, p, cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.options.video.short_side = side;
-                        cx.notify();
+                        this.keep_choice(cx);
                     }))
                 })
                 .collect();
@@ -1026,7 +1075,7 @@ impl Converter {
                 .map(|&(semi, label)| {
                     chip(format!("rc-csv-{semi}"), label, semicolon == semi, !self.busy, z, p, cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.options.table.semicolon = semi;
-                        cx.notify();
+                        this.keep_choice(cx);
                     }))
                 })
                 .collect();
@@ -1037,7 +1086,7 @@ impl Converter {
                 .map(|&(one, label)| {
                     chip(format!("rc-json-{one}"), label, compact == one, !self.busy, z, p, cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.options.table.compact_json = one;
-                        cx.notify();
+                        this.keep_choice(cx);
                     }))
                 })
                 .collect();
@@ -1439,9 +1488,15 @@ impl Converter {
             );
         }
 
-        // the action bar at the foot of the card: the summary and the one big action
+        // the action bar at the foot of the card: the summary and the one big action. Every file
+        // in the list that can take the picked format goes with it, so a batch says how many.
+        let batch = chosen.map(|t| self.batch_for(t).len()).unwrap_or(0);
         let (summary, go_label): (String, String) = match chosen {
-            Some(_) if self.busy => (format!("Converting {name}"), "Converting…".to_string()),
+            Some(_) if self.busy => (
+                if batch > 1 { format!("Converting {batch} files") } else { format!("Converting {name}") },
+                "Converting…".to_string(),
+            ),
+            Some(t) if batch > 1 => (format!("{batch} files · {name} and {} more", batch - 1), format!("Convert → {}", t.label())),
             Some(t) => (format!("1 file · {name}"), format!("Convert → {}", t.label())),
             None => ("Nothing to convert".to_string(), "Convert".to_string()),
         };

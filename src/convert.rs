@@ -90,7 +90,7 @@ pub fn run_video_helper(args: &[String]) -> i32 {
         }
     }
     let mut lines = Lines { last: -1 };
-    let Some(job) = VideoJob::from_args(args).filter(|job| allowed(job)) else {
+    let Some(job) = VideoJob::from_args(args).filter(allowed) else {
         lines.say("E the converter was not asked for a video it takes");
         return 2;
     };
@@ -117,7 +117,7 @@ fn plain_path(p: &Path) -> bool {
     let starts_verbatim = chars.next() == Some('\\') && chars.next() == Some('\\');
     if starts_verbatim {
         let device = s.chars().nth(2) == Some('.') || s.to_ascii_uppercase().contains("GLOBALROOT");
-        return device == false;
+        return !device;
     }
     true
 }

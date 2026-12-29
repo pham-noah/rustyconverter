@@ -5,6 +5,7 @@
 
 mod app;
 mod convert;
+mod defaults;
 mod glass;
 mod look;
 mod palette;
