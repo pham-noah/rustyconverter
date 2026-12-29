@@ -39,6 +39,14 @@ of that kind and leaves the others alone. Click a second format and both stay li
 writes each picked format for every file that can take it, so a PNG can become a JPEG and a WebP
 in the same run. The set is kept per kind of file, like the options.
 
+## While it converts
+
+Each row shows how far its own file got, as a percentage with a bar along its foot. The action
+bar counts the files finished out of the batch and the time left, and its button reads Cancel:
+clicking it stops the batch between files, and inside a file wherever the encoder can stop.
+A finished row shows what changed in size, like `63 KB → 82 KB (+30%)`. A row that failed reads
+Failed, the reason is written under the options, and its Retry button runs that file again.
+
 ## Install
 
 Download the zip from the [releases](https://github.com/pham-noah/rustyconverter/releases) page

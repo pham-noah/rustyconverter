@@ -6,7 +6,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::{Theme, ThemeMode, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -222,16 +224,58 @@ fn pick_files() -> Vec<PathBuf> {
     Vec::new()
 }
 
-/// Converts the jobs, one by one, off the interface thread: a file can go to more than one
-/// format and one format to many files. Lines say what was made; files that failed come back as
-/// errors rather than stopping the rest.
-fn run_batch(jobs: &[(PathBuf, Target)], options: &Options) -> Result<(Vec<String>, Vec<String>), String> {
+/// Where one job of the queue stands.
+#[derive(Clone, Debug, PartialEq)]
+enum JobState {
+    Queued,
+    /// 0..=1 as the work goes: the encoder's own numbers, or zero until a single-step job ends.
+    Running(f32),
+    Done { bytes_in: u64, bytes_out: u64 },
+    Failed(String),
+    /// Cut short by Cancel before it finished.
+    Stopped,
+}
+
+/// One job of a run: one file on its way to one format.
+#[derive(Clone, Debug)]
+struct Job {
+    file: PathBuf,
+    target: Target,
+    state: JobState,
+}
+
+/// What the worker thread tells the window while a batch runs.
+enum BatchEvent {
+    Started(PathBuf, Target),
+    Progress(PathBuf, Target, f32),
+    Done { file: PathBuf, target: Target, bytes_in: u64, bytes_out: u64 },
+    Failed(PathBuf, Target, String),
+    Stopped(PathBuf, Target),
+    Finished,
+}
+
+/// Converts the jobs, one by one, on the worker thread: a file can go to more than one format
+/// and one format to many files. `tx` carries the progress to the window and the lines come
+/// back at the end: what was made, and what failed or left a note. `cancel` stops the batch
+/// between jobs and is asked by the converters between blocks.
+fn run_batch(jobs: &[(PathBuf, Target)], options: &Options, cancel: &AtomicBool, tx: &Sender<BatchEvent>) -> (Vec<String>, Vec<String>) {
     let mut made = Vec::new();
     let mut failed = Vec::new();
     for (file, target) in jobs {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let _ = tx.send(BatchEvent::Started(file.clone(), *target));
         let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| file.display().to_string());
-        match convert::convert(file, *target, options) {
+        let bytes_in = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
+        let stopped = || cancel.load(Ordering::Relaxed);
+        let mut tell = |fraction: f32| {
+            let _ = tx.send(BatchEvent::Progress(file.clone(), *target, fraction.clamp(0.0, 1.0)));
+        };
+        match convert::convert_controlled(file, *target, options, &mut tell, &stopped) {
             Ok(done) => {
+                let bytes_out = done.files.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
+                let _ = tx.send(BatchEvent::Done { file: file.clone(), target: *target, bytes_in, bytes_out });
                 for p in &done.files {
                     let out = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
                     made.push(format!("{name} -> {out}"));
@@ -240,13 +284,38 @@ fn run_batch(jobs: &[(PathBuf, Target)], options: &Options) -> Result<(Vec<Strin
                     failed.push(format!("{name}: {note}"));
                 }
             }
-            Err(e) => failed.push(format!("{name}: {e:#}")),
+            // a job stopped by Cancel is not a failure: the row says so and nothing is reported
+            Err(_) if cancel.load(Ordering::Relaxed) => {
+                let _ = tx.send(BatchEvent::Stopped(file.clone(), *target));
+            }
+            Err(e) => {
+                let why = format!("{e:#}");
+                let _ = tx.send(BatchEvent::Failed(file.clone(), *target, why.clone()));
+                failed.push(format!("{name}: {why}"));
+            }
         }
     }
-    if made.is_empty() && !failed.is_empty() {
-        return Err(failed.join("\n"));
+    let _ = tx.send(BatchEvent::Finished);
+    (made, failed)
+}
+
+/// The size change of a finished row: `63 KB → 82 KB (+30%)`. None when no size was recorded.
+fn delta_label(jobs: &[&Job]) -> Option<String> {
+    let (mut b_in, mut b_out) = (0u64, 0u64);
+    let mut any = false;
+    for j in jobs {
+        if let JobState::Done { bytes_in, bytes_out } = j.state {
+            any = true;
+            b_in += bytes_in;
+            b_out += bytes_out;
+        }
     }
-    Ok((made, failed))
+    if !any || b_in == 0 {
+        return None;
+    }
+    let pct = ((b_out as f64 - b_in as f64) / b_in as f64 * 100.0).round() as i64;
+    let sign = if pct > 0 { format!("+{pct}%") } else { format!("{pct}%") };
+    Some(format!("{} → {} ({sign})", fmt_bytes(b_in), fmt_bytes(b_out)))
 }
 
 fn fmt_bytes(bytes: u64) -> String {
@@ -401,8 +470,23 @@ fn sweep_line(p: Palette, z: f32) -> AnyElement {
         .into_any_element()
 }
 
+/// A determinate bar of accent under a row: how far its conversion got.
+fn progress_bar(p: Palette, z: f32, fraction: f32) -> AnyElement {
+    let a = p.accent;
+    let f = fraction.clamp(0.0, 1.0);
+    div()
+        .w_full()
+        .h(px(2.0 * z))
+        .rounded(px(1.0))
+        .overflow_hidden()
+        .bg(Hsla { a: 0.16, ..a })
+        .child(div().h_full().w(relative(f)).rounded(px(1.0)).bg(a))
+        .into_any_element()
+}
+
 /// The big action on the action bar: what the window will do, and how to do it from the keyboard.
-/// While it works the label stays on the accent and a band of light runs across the face.
+/// While it works the label stays on the accent and a band of light runs across the face; a
+/// press then cancels the batch.
 fn go_button(
     label: &str,
     hint: &str,
@@ -457,9 +541,7 @@ fn go_button(
                     .child(hint.to_string()),
             )
         });
-    let base = if busy {
-        base
-    } else if enabled {
+    let base = if enabled || busy {
         base.cursor_pointer()
             .tab_index(0)
             .focus_visible(move |s| s.border_1().border_color(p.text))
@@ -533,6 +615,14 @@ pub struct Converter {
     /// The formats picked for the selected file, in the order they are offered. Empty when the
     /// window is on its default: the format used last, else the first one offered.
     picked: Vec<Target>,
+    /// The jobs of the last run in order, with where each one stands: the queue the rows show.
+    queue: Vec<Job>,
+    /// The switch the running batch asks between jobs and blocks: true stops it.
+    cancel: Option<Arc<AtomicBool>>,
+    /// When the running batch began, for the time-left line.
+    batch_started: Option<Instant>,
+    /// A plain line under the options when a run was stopped part-way.
+    note: Option<String>,
     options: Options,
     busy: bool,
     /// `a.png -> a.jpg` lines of the last conversion.
@@ -601,6 +691,10 @@ impl Converter {
             files,
             selected,
             picked: Vec::new(),
+            queue: Vec::new(),
+            cancel: None,
+            batch_started: None,
+            note: None,
             options: Options::default(),
             busy: false,
             results: Vec::new(),
@@ -760,6 +854,10 @@ impl Converter {
         }
         self.results.clear();
         self.error = None;
+        if !self.busy {
+            self.queue.clear();
+            self.note = None;
+        }
         self.view_seq = self.view_seq.wrapping_add(1);
         if self.files.len() > before {
             // the drop landed: a ring of accent washes out over the window while the new rows
@@ -794,6 +892,10 @@ impl Converter {
         self.picked.clear();
         self.results.clear();
         self.error = None;
+        if !self.busy {
+            self.queue.clear();
+            self.note = None;
+        }
         self.view_seq = self.view_seq.wrapping_add(1);
         self.reload_preview();
         self.apply_defaults();
@@ -826,6 +928,8 @@ impl Converter {
         self.picked.clear();
         self.results.clear();
         self.error = None;
+        self.queue.clear();
+        self.note = None;
         self.leaving = Some(path.clone());
         self.view_seq = self.view_seq.wrapping_add(1);
         self.reload_preview();
@@ -859,6 +963,10 @@ impl Converter {
         self.leaving = None;
         self.results.clear();
         self.error = None;
+        if !self.busy {
+            self.queue.clear();
+            self.note = None;
+        }
         self.view_seq = self.view_seq.wrapping_add(1);
         cx.notify();
     }
@@ -1030,28 +1138,151 @@ impl Converter {
         }
         self.busy = true;
         self.error = None;
+        self.note = None;
         self.results.clear();
+        self.queue = jobs
+            .iter()
+            .map(|(file, target)| Job { file: file.clone(), target: *target, state: JobState::Queued })
+            .collect();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel = Some(cancel.clone());
+        self.batch_started = Some(Instant::now());
         self.view_seq = self.view_seq.wrapping_add(1);
         cx.notify();
         let options = self.options;
         cx.spawn_in(window, async move |this, cx| {
-            let outcome = cx.background_executor().spawn(async move { run_batch(&jobs, &options) }).await;
-            let _ = this.update_in(cx, |this, _window, cx| {
-                this.busy = false;
-                match outcome {
-                    Ok((made, failed)) => {
-                        this.results = made;
-                        if !failed.is_empty() {
-                            this.error = Some(failed.join("\n"));
-                        }
-                    }
-                    Err(e) => this.error = Some(e),
+            let (tx, rx) = std::sync::mpsc::channel::<BatchEvent>();
+            let work = cx.background_executor().spawn(async move { run_batch(&jobs, &options, &cancel, &tx) });
+            // the worker reports as it goes; the window reads its mail ten times a second
+            loop {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+                let mut events = Vec::new();
+                let mut finished = false;
+                let mut closed = false;
+                while let Ok(ev) = rx.try_recv() {
+                    finished |= matches!(ev, BatchEvent::Finished);
+                    events.push(ev);
                 }
-                this.view_seq = this.view_seq.wrapping_add(1);
+                if let Err(std::sync::mpsc::TryRecvError::Disconnected) = rx.try_recv() {
+                    closed = true;
+                }
+                if !events.is_empty()
+                    && this
+                        .update_in(cx, |this, _, cx| {
+                            this.apply_events(events);
+                            cx.notify();
+                        })
+                        .is_err()
+                {
+                    return;
+                }
+                if finished || closed {
+                    break;
+                }
+            }
+            let outcome = work.await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                this.finish_batch(outcome);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Puts the events the worker sent since the last look into the queue.
+    fn apply_events(&mut self, events: Vec<BatchEvent>) {
+        for ev in events {
+            match ev {
+                BatchEvent::Started(file, target) => self.set_job(&file, target, JobState::Running(0.0)),
+                BatchEvent::Progress(file, target, p) => {
+                    if let Some(job) = self.queue.iter_mut().find(|j| j.file == file && j.target == target) {
+                        if matches!(job.state, JobState::Running(_) | JobState::Queued) {
+                            job.state = JobState::Running(p);
+                        }
+                    }
+                }
+                BatchEvent::Done { file, target, bytes_in, bytes_out } => {
+                    self.set_job(&file, target, JobState::Done { bytes_in, bytes_out });
+                }
+                BatchEvent::Failed(file, target, why) => self.set_job(&file, target, JobState::Failed(why)),
+                BatchEvent::Stopped(file, target) => self.set_job(&file, target, JobState::Stopped),
+                BatchEvent::Finished => {}
+            }
+        }
+    }
+
+    fn set_job(&mut self, file: &Path, target: Target, state: JobState) {
+        if let Some(job) = self.queue.iter_mut().find(|j| j.file == file && j.target == target) {
+            job.state = state;
+        }
+    }
+
+    /// The batch is over: what was never begun or cut short reads Stopped, and the lines land.
+    fn finish_batch(&mut self, outcome: (Vec<String>, Vec<String>)) {
+        let (made, failed) = outcome;
+        self.busy = false;
+        self.cancel = None;
+        self.batch_started = None;
+        for job in &mut self.queue {
+            if matches!(job.state, JobState::Queued | JobState::Running(_)) {
+                job.state = JobState::Stopped;
+            }
+        }
+        let total = self.queue.len();
+        let stopped = self.queue.iter().filter(|j| matches!(j.state, JobState::Stopped)).count();
+        if stopped > 0 {
+            self.note = Some(if stopped == 1 {
+                format!("Stopped, 1 of {total} not finished.")
+            } else {
+                format!("Stopped, {stopped} of {total} not finished.")
+            });
+        }
+        self.results = made;
+        if !failed.is_empty() {
+            self.error = Some(failed.join("\n"));
+        }
+    }
+
+    /// The Cancel press: the running batch stops between jobs and inside a job between blocks.
+    fn cancel_batch(&mut self, cx: &mut Context<Self>) {
+        if let Some(flag) = &self.cancel {
+            flag.store(true, Ordering::Relaxed);
+            cx.notify();
+        }
+    }
+
+    /// Retries the jobs of `file` that failed, and only those.
+    fn retry_file(&mut self, file: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let jobs: Vec<(PathBuf, Target)> = self
+            .queue
+            .iter()
+            .filter(|j| j.file == file && matches!(j.state, JobState::Failed(_)))
+            .map(|j| (j.file.clone(), j.target))
+            .collect();
+        if jobs.is_empty() {
+            return;
+        }
+        self.start_convert(jobs, window, cx);
+    }
+
+    /// How far the whole batch is, 0..=1: a queued job counts as nothing, a finished one as all.
+    fn batch_fraction(&self) -> f32 {
+        if self.queue.is_empty() {
+            return 0.0;
+        }
+        let sum: f32 = self
+            .queue
+            .iter()
+            .map(|j| match j.state {
+                JobState::Queued => 0.0,
+                JobState::Running(p) => p.clamp(0.0, 1.0),
+                JobState::Done { .. } | JobState::Failed(_) | JobState::Stopped => 1.0,
+            })
+            .sum();
+        sum / self.queue.len() as f32
     }
 
     // ------------------------------------------------------------------ the parts ----
@@ -1159,6 +1390,38 @@ impl Converter {
         let folder = file.parent().map(|d| d.display().to_string()).unwrap_or_default();
         let active = self.selected == Some(i) && !is_leaving;
         let on_click = cx.listener(move |this, _: &ClickEvent, _, cx| this.select(i, cx));
+        // where this file stands in the queue: its jobs, how far they got and how it ended
+        let mine: Vec<&Job> = self.queue.iter().filter(|j| j.file == file).collect();
+        let failed = mine.iter().any(|j| matches!(j.state, JobState::Failed(_)));
+        let working = self.busy && !mine.is_empty() && !failed;
+        let frac = if mine.is_empty() {
+            0.0
+        } else {
+            mine.iter()
+                .map(|j| match j.state {
+                    JobState::Queued => 0.0,
+                    JobState::Running(p) => p.clamp(0.0, 1.0),
+                    _ => 1.0,
+                })
+                .sum::<f32>()
+                / mine.len() as f32
+        };
+        let started = mine.iter().any(|j| matches!(j.state, JobState::Running(_) | JobState::Done { .. }));
+        let (second, second_color): (String, Hsla) = if failed {
+            ("Failed".to_string(), p.danger)
+        } else if working {
+            if started {
+                (format!("{}%", (frac * 100.0).round() as u32), p.text_secondary)
+            } else {
+                ("Queued".to_string(), p.text_tertiary)
+            }
+        } else if let Some(delta) = delta_label(&mine) {
+            (delta, p.text_secondary)
+        } else if mine.iter().any(|j| matches!(j.state, JobState::Stopped)) {
+            ("Stopped".to_string(), p.text_tertiary)
+        } else {
+            (folder, p.text_tertiary)
+        };
         let thumb: AnyElement = match self.thumbs.get(file) {
             Some(t) => div()
                 .flex_shrink_0()
@@ -1195,9 +1458,28 @@ impl Converter {
                     .min_w(px(0.0))
                     .gap(px(1.0 * z))
                     .child(div().text_size(px(12.5 * z)).text_color(p.text).whitespace_nowrap().overflow_hidden().text_ellipsis().child(key.clone()))
-                    .child(div().text_size(px(10.0 * z)).text_color(p.text_tertiary).whitespace_nowrap().overflow_hidden().text_ellipsis().child(folder)),
+                    .child(div().text_size(px(10.0 * z)).text_color(second_color).whitespace_nowrap().overflow_hidden().text_ellipsis().child(second)),
             )
-            .children(if self.busy && active {
+            .children(if failed {
+                let retry_path = file.to_path_buf();
+                let on_retry = cx.listener(move |this, _: &ClickEvent, window, cx| this.retry_file(&retry_path, window, cx));
+                Some(
+                    div()
+                        .id(ElementId::Name(format!("rc-retry-{i}").into()))
+                        .px(px(7.0 * z))
+                        .py(px(3.0 * z))
+                        .rounded(px(6.0))
+                        .text_size(px(10.5 * z))
+                        .text_color(p.accent)
+                        .cursor_pointer()
+                        .tab_index(0)
+                        .focus_visible(move |s| s.border_1().border_color(p.accent))
+                        .hover(move |s| s.bg(p.hover))
+                        .on_click(on_retry)
+                        .child("Retry")
+                        .into_any_element(),
+                )
+            } else if self.busy && active {
                 Some(
                     div()
                         .w(px(8.0 * z))
@@ -1235,9 +1517,11 @@ impl Converter {
             } else {
                 None
             })
-            .when(self.busy && active, |d| {
-                // the row being converted carries the scan light along its foot
-                d.child(div().absolute().bottom(px(0.0)).left(px(4.0 * z)).right(px(4.0 * z)).child(sweep_line(p, z)))
+            .when(working, |d| {
+                // the row being converted carries a bar along its foot: filled as far as it got,
+                // or the scan light while there is no number yet
+                let line = if started && frac > 0.0 { progress_bar(p, z, frac) } else { sweep_line(p, z) };
+                d.child(div().absolute().bottom(px(0.0)).left(px(4.0 * z)).right(px(4.0 * z)).child(line))
             });
 
         if is_leaving {
@@ -1547,28 +1831,60 @@ impl Converter {
                     .into_any_element(),
             );
         }
+        if let Some(note) = self.note.clone() {
+            body.push(div().w_full().text_size(px(11.5 * z)).text_color(p.text_secondary).child(note).into_any_element());
+        }
 
         // the action bar at the foot of the card: the summary and the one big action. Every
         // picked format goes to every file in the list that can take it, so a batch says how many.
+        // While the batch runs the summary is the queue's own count and time left, and the button
+        // reads Cancel.
         let outputs: usize = chosen.iter().map(|t| self.batch_for(*t).len()).sum();
-        let (summary, go_label): (String, String) = match chosen.len() {
-            0 => ("Nothing to convert".to_string(), "Convert".to_string()),
-            _ if self.busy => (
-                if outputs > 1 { format!("Converting {outputs} files") } else { format!("Converting {name}") },
-                "Converting…".to_string(),
-            ),
-            1 if outputs > 1 => (
-                format!("{outputs} files · {name} and {} more", outputs - 1),
-                format!("Convert → {}", chosen[0].label()),
-            ),
-            1 => (format!("1 file · {name}"), format!("Convert → {}", chosen[0].label())),
-            _ => (
-                format!("{outputs} outputs · {}", chosen.iter().map(|t| t.label()).collect::<Vec<_>>().join(" + ")),
-                format!("Convert → {} formats", chosen.len()),
-            ),
+        let (summary, go_label): (String, String) = if self.busy {
+            let total = self.queue.len().max(1);
+            let done = self
+                .queue
+                .iter()
+                .filter(|j| matches!(j.state, JobState::Done { .. } | JobState::Failed(_) | JobState::Stopped))
+                .count();
+            let frac = self.batch_fraction();
+            let pct = (frac * 100.0).round() as u32;
+            let eta = match self.batch_started.map(|t| t.elapsed().as_secs_f32()).filter(|_| frac > 0.03) {
+                Some(elapsed) => {
+                    let left = elapsed * (1.0 - frac) / frac;
+                    if left < 1.0 {
+                        " · under 1 s left".to_string()
+                    } else if left < 90.0 {
+                        format!(" · ~{} s left", left.round() as u32)
+                    } else {
+                        format!(" · ~{} min left", (left / 60.0).ceil() as u32)
+                    }
+                }
+                None => String::new(),
+            };
+            (format!("{done} of {total} · {pct}%{eta}"), "Cancel".to_string())
+        } else {
+            match chosen.len() {
+                0 => ("Nothing to convert".to_string(), "Convert".to_string()),
+                1 if outputs > 1 => (
+                    format!("{outputs} files · {name} and {} more", outputs - 1),
+                    format!("Convert → {}", chosen[0].label()),
+                ),
+                1 => (format!("1 file · {name}"), format!("Convert → {}", chosen[0].label())),
+                _ => (
+                    format!("{outputs} outputs · {}", chosen.iter().map(|t| t.label()).collect::<Vec<_>>().join(" + ")),
+                    format!("Convert → {} formats", chosen.len()),
+                ),
+            }
         };
         let can_go = !self.busy && !chosen.is_empty();
-        let on_go = cx.listener(|this, _: &ClickEvent, window, cx| this.convert_selected(window, cx));
+        let on_go = cx.listener(|this, _: &ClickEvent, window, cx| {
+            if this.busy {
+                this.cancel_batch(cx);
+            } else {
+                this.convert_selected(window, cx);
+            }
+        });
         let go_hint = if self.busy { "" } else { "Enter" };
         let foot = h_flex()
             .w_full()

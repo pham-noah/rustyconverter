@@ -31,20 +31,42 @@ pub fn targets_for(paths: &[PathBuf]) -> Vec<Target> {
 /// Converts one file to one target, on the right layer: pictures, M4A and video through Windows'
 /// codecs and encoders, everything else through the pure core.
 pub fn convert(source: &Path, target: Target, options: &Options) -> Result<Converted> {
+    convert_controlled(source, target, options, &mut |_| {}, &|| false)
+}
+
+/// [`convert`] with the callbacks the window's queue needs: `progress(0..=1)` as the work goes
+/// and `cancel()` asked between steps. Pictures go through Windows' decode with no inner steps
+/// of their own, so they report zero until written; the video helper's permilles and the sound
+/// and archive encoders' own numbers come through as they are.
+pub fn convert_controlled(
+    source: &Path,
+    target: Target,
+    options: &Options,
+    progress: &mut dyn FnMut(f32),
+    cancel: &dyn Fn() -> bool,
+) -> Result<Converted> {
+    progress(0.0);
+    if cancel() {
+        return Err(anyhow!("{} was cancelled", source.display()));
+    }
     match target {
         Target::Picture(format) => {
             let path = rf_win::convert::picture(source, format, &options.picture)?;
+            progress(1.0);
             Ok(Converted { files: vec![path], notes: Vec::new() })
         }
         Target::Audio(AudioFormat::M4a) => {
-            let made = rf_win::convert_audio::convert_file(source, AudioFormat::M4a, &options.audio, &|_| {}, &mut |_| {}, &|| false)?;
+            let made = rf_win::convert_audio::convert_file(source, AudioFormat::M4a, &options.audio, &|_| {}, progress, cancel)?;
             match made {
-                Some(path) => Ok(Converted { files: vec![path], notes: Vec::new() }),
+                Some(path) => {
+                    progress(1.0);
+                    Ok(Converted { files: vec![path], notes: Vec::new() })
+                }
                 None => Err(anyhow!("{} was cancelled", source.display())),
             }
         }
-        Target::Video(video) => convert_video(source, video, &options.video),
-        other => rc_core::convert_file_with(source, other, options),
+        Target::Video(video) => convert_video(source, video, &options.video, progress, cancel),
+        other => rc_core::convert_file_controlled(source, other, options, progress, cancel),
     }
 }
 
@@ -157,8 +179,14 @@ fn parse_line(line: &str) -> Option<Line> {
 }
 
 /// Converts one video beside itself: the new file is made empty here, the helper fills it, and it
-/// is removed again when the helper fails, crashes or hangs.
-fn convert_video(source: &Path, target: VideoTarget, options: &VideoOptions) -> Result<Converted> {
+/// is removed again when the helper fails, crashes, hangs or is cancelled.
+fn convert_video(
+    source: &Path,
+    target: VideoTarget,
+    options: &VideoOptions,
+    progress: &mut dyn FnMut(f32),
+    cancel: &dyn Fn() -> bool,
+) -> Result<Converted> {
     // (the helper is given full paths: a command line may name the file relative to its folder)
     let source = std::path::absolute(source)?;
     let source = source.as_path();
@@ -166,7 +194,7 @@ fn convert_video(source: &Path, target: VideoTarget, options: &VideoOptions) -> 
     let dest = rf_convert::video::reserve_new(dir, &rf_convert::target_name(source, target.ext()))?;
     let job = VideoJob { source: source.to_path_buf(), dest: dest.clone(), target, options: *options };
     let mut notes = Vec::new();
-    match run_helper(&job, &mut notes) {
+    match run_helper(&job, &mut notes, progress, cancel) {
         Ok(()) => Ok(Converted { files: vec![dest], notes }),
         Err(e) => {
             // (the half file is never left: the name was ours, so removing it takes nobody's file)
@@ -176,7 +204,7 @@ fn convert_video(source: &Path, target: VideoTarget, options: &VideoOptions) -> 
     }
 }
 
-fn run_helper(job: &VideoJob, notes: &mut Vec<String>) -> Result<()> {
+fn run_helper(job: &VideoJob, notes: &mut Vec<String>, progress: &mut dyn FnMut(f32), cancel: &dyn Fn() -> bool) -> Result<()> {
     use std::os::windows::process::CommandExt;
     let exe = std::env::current_exe()?;
     let mut cmd = Command::new(exe);
@@ -199,7 +227,10 @@ fn run_helper(job: &VideoJob, notes: &mut Vec<String>) -> Result<()> {
     let mut last_heard = Instant::now();
     let outcome: Result<()> = loop {
         match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(Line::Progress(_)) => last_heard = Instant::now(),
+            Ok(Line::Progress(p)) => {
+                last_heard = Instant::now();
+                progress(p as f32 / 1000.0);
+            }
             Ok(Line::Note(what)) => {
                 last_heard = Instant::now();
                 notes.push(what);
@@ -207,6 +238,9 @@ fn run_helper(job: &VideoJob, notes: &mut Vec<String>) -> Result<()> {
             Ok(Line::Done) => break Ok(()),
             Ok(Line::Failed(why)) => break Err(anyhow!("{why}")),
             Err(RecvTimeoutError::Timeout) => {
+                if cancel() {
+                    break Err(anyhow!("the conversion was cancelled"));
+                }
                 if last_heard.elapsed() > SILENCE {
                     break Err(anyhow!("the converter stopped answering and was ended"));
                 }

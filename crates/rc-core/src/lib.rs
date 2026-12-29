@@ -297,34 +297,56 @@ pub fn convert_file(source: &Path, target: Target) -> Result<Converted> {
 /// [`convert_file`] with the options the person picked. Video targets and M4A are written by the
 /// platform layer (`rf-win`) the window and command line carry; this function refuses them.
 pub fn convert_file_with(source: &Path, target: Target, options: &Options) -> Result<Converted> {
-    match target {
-        Target::Picture(format) => convert_picture(source, format, &options.picture),
+    let mut none = |_: f32| {};
+    let never = || false;
+    convert_file_controlled(source, target, options, &mut none, &never)
+}
+
+/// [`convert_file_with`] with two callbacks the window's queue uses: `progress(0..=1)` as the
+/// work goes, and `cancel()` asked between blocks — true stops it and no half-written file
+/// stays. A target with no inner steps of its own still reports 0 and 1.
+pub fn convert_file_controlled(
+    source: &Path,
+    target: Target,
+    options: &Options,
+    progress: &mut dyn FnMut(f32),
+    cancel: &dyn Fn() -> bool,
+) -> Result<Converted> {
+    progress(0.0);
+    if cancel() {
+        return Err(anyhow!("{} was cancelled", source.display()));
+    }
+    let done = match target {
+        Target::Picture(format) => convert_picture(source, format, &options.picture, progress)?,
         Target::Text(format) => {
             let file = rf_convert::convert_text_file(source, format)?;
-            Ok(Converted { files: vec![file], notes: Vec::new() })
+            Converted { files: vec![file], notes: Vec::new() }
         }
         Target::Table(format) => {
             let files = rf_convert::convert_table_file(source, format, &options.table)?;
-            Ok(Converted { files, notes: Vec::new() })
+            Converted { files, notes: Vec::new() }
         }
-        Target::Audio(format) => convert_audio(source, format, &options.audio),
+        Target::Audio(format) => convert_audio(source, format, &options.audio, progress, cancel)?,
         Target::Document(format) => {
             let done = rf_convert::convert_document_file(source, format)?;
-            Ok(Converted { files: done.files, notes: done.notes })
+            Converted { files: done.files, notes: done.notes }
         }
-        Target::Video(_) => Err(anyhow!("video is converted by Windows' Media Foundation, which the core does not carry")),
-        Target::Archive(format) => convert_archive(source, format),
-    }
+        Target::Video(_) => return Err(anyhow!("video is converted by Windows' Media Foundation, which the core does not carry")),
+        Target::Archive(format) => convert_archive(source, format, progress, cancel)?,
+    };
+    progress(1.0);
+    Ok(done)
 }
 
 /// Decodes with the `image` crate (rustyfiles asks Windows' codecs through `rf-win`), then hands
 /// the pixels to rustyfiles' encoder so the output matches what rustyfiles itself would write.
-fn convert_picture(source: &Path, format: PictureFormat, options: &PictureOptions) -> Result<Converted> {
+fn convert_picture(source: &Path, format: PictureFormat, options: &PictureOptions, progress: &mut dyn FnMut(f32)) -> Result<Converted> {
     let opened = image::ImageReader::open(source)
         .with_context(|| format!("{} cannot be opened", source.display()))?
         .with_guessed_format()
         .with_context(|| format!("{} cannot be read", source.display()))?;
     let decoded = opened.decode().with_context(|| format!("{} cannot be decoded as a picture", source.display()))?;
+    progress(0.35);
     let rgba = decoded.to_rgba8();
     let (width, height) = rgba.dimensions();
     let bytes = rf_convert::encode_picture(
@@ -333,13 +355,20 @@ fn convert_picture(source: &Path, format: PictureFormat, options: &PictureOption
         options,
     )
     .with_context(|| format!("{} cannot be written as {}", source.display(), format.label()))?;
+    progress(0.8);
     let dir = source.parent().ok_or_else(|| anyhow!("{} has no folder", source.display()))?;
     let name = rf_convert::target_name(source, format.ext());
     let path = rf_convert::write_new(dir, &name, &bytes).with_context(|| format!("{} cannot be written", dir.join(&name).display()))?;
     Ok(Converted { files: vec![path], notes: Vec::new() })
 }
 
-fn convert_audio(source: &Path, format: AudioFormat, options: &AudioOptions) -> Result<Converted> {
+fn convert_audio(
+    source: &Path,
+    format: AudioFormat,
+    options: &AudioOptions,
+    progress: &mut dyn FnMut(f32),
+    cancel: &dyn Fn() -> bool,
+) -> Result<Converted> {
     ensure!(
         format != AudioFormat::M4a,
         "M4A is written by Windows' encoder, which the core does not carry"
@@ -356,7 +385,7 @@ fn convert_audio(source: &Path, format: AudioFormat, options: &AudioOptions) -> 
         AudioFormat::Mp3 => Box::new(audio::Mp3Sink::new(file, rate, channels, options.bitrate_kbps)?),
         AudioFormat::M4a => unreachable!("checked above"),
     };
-    let finished = audio::transcode(reader, rate, channels, sink, &mut |_| {}, &|| false);
+    let finished = audio::transcode(reader, rate, channels, sink, progress, cancel);
     match finished {
         Ok(true) => {
             if options.keep_tags {
@@ -378,8 +407,18 @@ fn convert_audio(source: &Path, format: AudioFormat, options: &AudioOptions) -> 
 
 /// Archives into another archive: the members go straight from the old archive's reader into the
 /// new one and land beside the source.
-fn convert_archive(source: &Path, format: rf_archive::Format) -> Result<Converted> {
-    let made = rf_archive::convert(source, format, 5, &mut |_| {}, &|| false)?;
+fn convert_archive(source: &Path, format: rf_archive::Format, progress: &mut dyn FnMut(f32), cancel: &dyn Fn() -> bool) -> Result<Converted> {
+    let made = rf_archive::convert(
+        source,
+        format,
+        5,
+        &mut |p| {
+            if p.total_bytes > 0 {
+                progress((p.done_bytes as f64 / p.total_bytes as f64).clamp(0.0, 1.0) as f32);
+            }
+        },
+        cancel,
+    )?;
     let mut notes = Vec::new();
     if made.links_left_out > 0 {
         notes.push(format!("{} links could not be carried into the new archive", made.links_left_out));
@@ -547,6 +586,28 @@ mod tests {
         let done = convert_file_with(&src, Target::Picture(PictureFormat::Jpeg), &options).unwrap();
         let out = image::open(&done.files[0]).unwrap();
         assert_eq!((out.width(), out.height()), (10, 5), "the long side is 10 and the shape is kept");
+    }
+
+    #[test]
+    fn progress_runs_from_zero_to_one_and_cancel_stops_before_anything_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("dot.png");
+        image::RgbaImage::from_pixel(3, 2, image::Rgba([1, 2, 3, 255])).save(&src).unwrap();
+        let mut seen: Vec<f32> = Vec::new();
+        let never = || false;
+        let done = convert_file_controlled(&src, Target::Picture(PictureFormat::Jpeg), &Options::default(), &mut |p| seen.push(p), &never).unwrap();
+        assert_eq!(seen.first(), Some(&0.0), "starts at zero");
+        assert_eq!(seen.last(), Some(&1.0), "ends at one");
+        assert!(seen.windows(2).all(|w| w[1] >= w[0]), "never goes backwards: {seen:?}");
+        assert!(done.files[0].exists());
+
+        // a cancel before the work starts writes nothing and says why
+        let other = dir.path().join("again.png");
+        image::RgbaImage::from_pixel(3, 2, image::Rgba([9, 9, 9, 255])).save(&other).unwrap();
+        let yes = || true;
+        let err = convert_file_controlled(&other, Target::Picture(PictureFormat::Jpeg), &Options::default(), &mut |_| {}, &yes).unwrap_err();
+        assert!(format!("{err:#}").contains("cancelled"), "{err:#}");
+        assert!(!dir.path().join("again.jpg").exists(), "no file from a cancelled job");
     }
 
     #[test]
