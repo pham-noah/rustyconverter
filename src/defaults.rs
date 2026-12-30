@@ -22,6 +22,15 @@ pub enum Side {
     Px(u32),
 }
 
+/// What happens to a picture's camera notes, as the defaults file spells it.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetaRow {
+    Strip,
+    NoPlace,
+    Keep,
+}
+
 /// The rows of one format. `None` is a row that was never set.
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Rows {
@@ -39,6 +48,12 @@ pub struct Rows {
     pub semicolon: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact_json: Option<bool>,
+    /// What happens to the camera notes in a picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<MetaRow>,
+    /// A PDF's every page instead of the first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_pages: Option<bool>,
 }
 
 impl Side {
@@ -65,6 +80,11 @@ impl Rows {
             Target::Picture(_) => {
                 rows.quality = Some(options.picture.quality);
                 rows.side = Side::of(options.picture.max_side);
+                rows.metadata = Some(match options.picture.metadata {
+                    rf_convert::Metadata::Remove => MetaRow::Strip,
+                    rf_convert::Metadata::KeepWithoutLocation => MetaRow::NoPlace,
+                    rf_convert::Metadata::Keep => MetaRow::Keep,
+                });
             }
             Target::Audio(_) | Target::Video(_) => {
                 rows.bitrate_kbps = Some(options.audio.bitrate_kbps);
@@ -78,6 +98,9 @@ impl Rows {
         if matches!(target, Target::Table(_)) {
             rows.semicolon = Some(options.table.semicolon);
             rows.compact_json = Some(options.table.compact_json);
+        }
+        if matches!(target, Target::Document(_)) {
+            rows.all_pages = Some(options.pdf.all_pages);
         }
         rows
     }
@@ -100,6 +123,16 @@ impl Rows {
         }
         if let Some(one) = self.compact_json {
             options.table.compact_json = one;
+        }
+        if let Some(mode) = self.metadata {
+            options.picture.metadata = match mode {
+                MetaRow::NoPlace => rf_convert::Metadata::KeepWithoutLocation,
+                MetaRow::Keep => rf_convert::Metadata::Keep,
+                MetaRow::Strip => rf_convert::Metadata::Remove,
+            };
+        }
+        if let Some(all) = self.all_pages {
+            options.pdf.all_pages = all;
         }
         _ = target;
     }

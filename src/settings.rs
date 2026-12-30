@@ -6,6 +6,29 @@ use std::path::PathBuf;
 
 use crate::place::Overwrite;
 
+/// A named set of options the user kept, for one family: the chips in Settings save it and the
+/// options row beside a file puts it back.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Preset {
+    pub name: String,
+    pub family: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<u8>,
+    /// None inside a preset means "Original" (the preset always carries this row).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub largest: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitrate_kbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_quality: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_pages: Option<bool>,
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -16,6 +39,10 @@ pub struct Settings {
     pub watch: Option<PathBuf>,
     /// A desktop notification when a batch that took a while finishes.
     pub notify: bool,
+    /// The window's theme: None follows look.json or Windows, else "light", "dark" or "black".
+    pub theme: Option<String>,
+    /// Named option sets per family, saved from Settings and put back from the options row.
+    pub presets: Vec<Preset>,
 }
 
 impl Default for Settings {
@@ -25,6 +52,8 @@ impl Default for Settings {
             overwrite: Overwrite::KeepBoth,
             watch: None,
             notify: false,
+            theme: None,
+            presets: Vec::new(),
         }
     }
 }
@@ -65,6 +94,18 @@ mod tests {
             overwrite: Overwrite::Recycle,
             watch: Some(PathBuf::from(r"C:\drop")),
             notify: true,
+            theme: Some("light".into()),
+            presets: vec![Preset {
+                name: "Pictures 1".into(),
+                family: "Pictures".into(),
+                quality: Some(85),
+                largest: Some(1920),
+                bitrate_kbps: None,
+                video_quality: None,
+                video_size: None,
+                metadata: Some("noplace".into()),
+                all_pages: None,
+            }],
         };
         let text = serde_json::to_string(&s).unwrap();
         let back: Settings = serde_json::from_str(&text).unwrap();

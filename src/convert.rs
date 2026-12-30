@@ -49,6 +49,12 @@ pub fn convert_controlled(
     }
     match target {
         Target::Picture(format) => {
+            // (a PDF page is drawn by hayro on rc-core's side, and the camera's EXIF turn is
+            // applied on that side too: Windows' codecs here leave a rotated photo sideways)
+            let ext = rf_convert::ext_of(source);
+            if ext == "pdf" || matches!(ext.as_str(), "jpg" | "jpeg" | "tif" | "tiff" | "bmp" | "qoi") {
+                return rc_core::convert_file_controlled(source, target, options, progress, cancel);
+            }
             let path = rf_win::convert::picture(source, format, &options.picture)?;
             progress(1.0);
             Ok(Converted { files: vec![path], notes: Vec::new() })

@@ -15,6 +15,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use rc_core::{Family, Options, Target};
+use rf_convert::Metadata;
 
 use crate::convert;
 use crate::defaults::{self, Defaults, Rows};
@@ -61,8 +62,9 @@ mod layout {
     pub const LAND_MS: u64 = 460;
 }
 
-// Enter converts the picked file, the same as the big button.
-actions!(rc_window, [ConvertSelected]);
+// The keyboard set: Enter converts, and the rest walk the list, add and remove files, cancel,
+// flip the Settings panel and the key sheet. Every one is listed on the sheet F1 shows.
+actions!(rc_window, [ConvertSelected, AddFiles, RemoveSelected, MoveUp, MoveDown, CancelBatch, ToggleSettings, KeySheet, Escape]);
 
 /// Starts the window with the look it resolved and the files given on the command line (none
 /// when rustyfiles opened the add-on by itself).
@@ -71,13 +73,29 @@ pub fn run(theme_arg: Option<String>, lang_arg: Option<String>, files: Vec<PathB
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            cx.bind_keys([KeyBinding::new("enter", ConvertSelected, None)]);
+            cx.bind_keys([
+                KeyBinding::new("enter", ConvertSelected, None),
+                KeyBinding::new("ctrl-o", AddFiles, None),
+                KeyBinding::new("up", MoveUp, None),
+                KeyBinding::new("down", MoveDown, None),
+                KeyBinding::new("delete", RemoveSelected, None),
+                KeyBinding::new("ctrl-.", CancelBatch, None),
+                KeyBinding::new("ctrl-,", ToggleSettings, None),
+                KeyBinding::new("f1", KeySheet, None),
+                KeyBinding::new("escape", Escape, None),
+            ]);
             let build = look::windows_build();
             let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
             let look_path = look::resolve_path(std::env::var_os("RUSTYFILES_LOOK").as_deref(), exe_dir.as_deref());
-            let resolved = match look_path.as_deref().and_then(look::load) {
-                Some(f) => look::resolve(&f, build),
-                None => {
+            let file_look = look_path.as_deref().and_then(look::load).map(|f| look::resolve(&f, build));
+            let chosen_theme = settings::load().theme;
+            let resolved = match (chosen_theme.as_deref(), &file_look) {
+                (Some(theme), _) => {
+                    let system_dark = matches!(cx.window_appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
+                    look::fallback(Some(theme), system_dark, build)
+                }
+                (None, Some(f)) => f.clone(),
+                (None, None) => {
                     let system_dark = matches!(cx.window_appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
                     look::fallback(theme_arg.as_deref(), system_dark, build)
                 }
@@ -105,10 +123,12 @@ pub fn run(theme_arg: Option<String>, lang_arg: Option<String>, files: Vec<PathB
             let theme_for_view = theme_arg.clone();
             let lang_for_view = lang_arg.clone();
             let initial = resolved.clone();
+            let file_for_view = file_look.clone();
             gpui_kit::open_window(options, cx, move |window, cx| {
                 cx.new(|cx| {
                     Converter::new(
                         initial.clone(),
+                        file_for_view.clone(),
                         look_watch,
                         theme_for_view.clone(),
                         lang_for_view.clone(),
@@ -395,6 +415,8 @@ fn glyph(path: &Path, big: bool, z: f32) -> AnyElement {
         Some(Family::Video) => (rgba(0x2dd4bf26), rgba(0x5eead4ff)),
         Some(Family::Text) => (rgba(0x94a3b826), rgba(0xcbd5e1ff)),
         Some(Family::Tables) => (rgba(0x38bdf826), rgba(0x7dd3fcff)),
+        Some(Family::Data) => (rgba(0x34d39926), rgba(0x6ee7b7ff)),
+        Some(Family::Pdf) => (rgba(0xf8717126), rgba(0xfca5a5ff)),
         Some(Family::Sound) => (rgba(0xa78bfa26), rgba(0xc4b5fdff)),
         Some(Family::Archives) => (rgba(0xfbbf2626), rgba(0xfcd34dff)),
         None => (rgba(0x94a3b826), rgba(0xcbd5e1ff)),
@@ -650,6 +672,8 @@ pub struct Converter {
     focus: FocusHandle,
     look: Look,
     p: Palette,
+    /// The look look.json gave at startup, kept so Theme → System falls back to it.
+    file_look: Option<Look>,
     look_watch: Watch,
     theme_arg: Option<String>,
     #[allow(dead_code)]
@@ -677,6 +701,8 @@ pub struct Converter {
     made: std::collections::HashSet<String>,
     /// The Settings panel is open over the window.
     panel: bool,
+    /// The key sheet (F1) is open over the window.
+    keys_sheet: bool,
     /// The row the preview card shows; `None` when the list is empty.
     selected: Option<usize>,
     /// The formats picked for the selected file, in the order they are offered. Empty when the
@@ -723,8 +749,10 @@ pub struct Converter {
 }
 
 impl Converter {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         look: Look,
+        file_look: Option<Look>,
         look_watch: Watch,
         theme_arg: Option<String>,
         lang_arg: Option<String>,
@@ -771,6 +799,7 @@ impl Converter {
             focus,
             look,
             p,
+            file_look,
             look_watch,
             theme_arg,
             lang_arg,
@@ -787,6 +816,7 @@ impl Converter {
             watch_seq: 0,
             made: std::collections::HashSet::new(),
             panel: false,
+            keys_sheet: false,
             selected,
             picked: Vec::new(),
             queue: Vec::new(),
@@ -905,13 +935,23 @@ impl Converter {
         let Some(text) = self.look_watch.poll() else { return };
         let build = look::windows_build();
         let parsed = text.as_deref().and_then(|t| serde_json::from_str::<look::LookFile>(t).ok());
-        let new_look = match parsed {
-            Some(f) => look::resolve(&f, build),
-            None => {
-                let system_dark = matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
-                look::fallback(self.theme_arg.as_deref(), system_dark, build)
-            }
+        let resolved_file = parsed.as_ref().map(|f| look::resolve(f, build));
+        if let Some(f) = &resolved_file {
+            self.file_look = Some(f.clone());
+        } else {
+            self.file_look = None;
+        }
+        let system_dark = matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
+        let new_look = match (self.settings.theme.as_deref(), &resolved_file) {
+            (Some(theme), _) => look::fallback(Some(theme), system_dark, build),
+            (None, Some(f)) => f.clone(),
+            (None, None) => look::fallback(self.theme_arg.as_deref(), system_dark, build),
         };
+        self.apply_look(new_look, window, cx);
+    }
+
+    /// Puts a resolved look on the window: palette, material, glass and font, all at once.
+    fn apply_look(&mut self, new_look: Look, window: &mut Window, cx: &mut Context<Self>) {
         Theme::change(if new_look.dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
         let shown = self.glass_shown;
         let palette = if shown { new_look.palette.over_glass(new_look.surface) } else { new_look.palette };
@@ -934,6 +974,21 @@ impl Converter {
             self.glass_started = false;
         }
         cx.notify();
+    }
+
+    /// Theme chosen in Settings: `None` follows look.json or Windows, otherwise light, dark or
+    /// black is applied straight away and kept in settings.json.
+    fn set_theme(&mut self, choice: Option<&'static str>, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.theme = choice.map(str::to_string);
+        self.settings.save();
+        let build = look::windows_build();
+        let system_dark = matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
+        let new_look = match (self.settings.theme.as_deref(), &self.file_look) {
+            (Some(theme), _) => look::fallback(Some(theme), system_dark, build),
+            (None, Some(f)) => f.clone(),
+            (None, None) => look::fallback(self.theme_arg.as_deref(), system_dark, build),
+        };
+        self.apply_look(new_look, window, cx);
     }
 
     fn palette_for(&self, glass_shown: bool) -> Palette {
@@ -1156,6 +1211,24 @@ impl Converter {
         self.view_seq = self.view_seq.wrapping_add(1);
         self.save_session();
         cx.notify();
+    }
+
+    /// Walks the selection one row up or down, skipping a row that is on its way out. A key
+    /// pressed at either end simply stays put.
+    fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(now) = self.selected else { return };
+        let mut i = now as isize;
+        loop {
+            i += delta;
+            if i < 0 || i as usize >= self.files.len() {
+                return;
+            }
+            if self.leaving.as_ref() == Some(&self.files[i as usize]) {
+                continue;
+            }
+            self.select(i as usize, cx);
+            return;
+        }
     }
 
     /// A click on a format chip: the format joins the picked set, or leaves it. The first click
@@ -1497,9 +1570,100 @@ impl Converter {
 
     // ------------------------------------------------------------------ the parts ----
 
+    /// The presets kept for the picked file's family as a chip row, with Save last. The family
+    /// the options do nothing for gets no row.
+    fn preset_row(&self, family: Family, z: f32, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !matches!(family, Family::Pictures | Family::Sound | Family::Video | Family::Pdf) {
+            return None;
+        }
+        let fam = family.label().to_string();
+        let mut chips: Vec<AnyElement> = Vec::new();
+        for pre in self.settings.presets.iter().filter(|x| x.family == fam) {
+            let apply = pre.clone();
+            chips.push(chip(format!("rc-preset-{}", pre.name), &pre.name, false, !self.busy, z, p, cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.apply_preset(&apply, cx);
+            })));
+        }
+        let save_label = format!("Save {}", fam.to_lowercase());
+        let fam_for_save = fam.clone();
+        chips.push(chip("rc-preset-save".to_string(), &save_label, false, !self.busy, z, p, cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.save_preset(&fam_for_save, cx);
+        })));
+        Some(option_group("Presets", chips, z, p))
+    }
+
+    /// Saves the options in force as the next preset for this family.
+    fn save_preset(&mut self, family: &str, cx: &mut Context<Self>) {
+        let o = &self.options;
+        let mut pre = settings::Preset {
+            name: String::new(),
+            family: family.to_string(),
+            quality: None,
+            largest: None,
+            bitrate_kbps: None,
+            video_quality: None,
+            video_size: None,
+            metadata: None,
+            all_pages: None,
+        };
+        match family {
+            "Pictures" => {
+                pre.quality = Some(o.picture.quality);
+                pre.largest = o.picture.max_side;
+                pre.metadata = Some(match o.picture.metadata {
+                    Metadata::Remove => "strip",
+                    Metadata::KeepWithoutLocation => "noplace",
+                    Metadata::Keep => "keep",
+                }.to_string());
+            }
+            "Sound" => pre.bitrate_kbps = Some(o.audio.bitrate_kbps),
+            "Video" => {
+                pre.bitrate_kbps = Some(o.audio.bitrate_kbps);
+                pre.video_quality = Some(defaults::video_index(o.video.quality));
+                pre.video_size = o.video.short_side;
+            }
+            "PDF" => pre.all_pages = Some(o.pdf.all_pages),
+            _ => return,
+        }
+        let n = 1 + self.settings.presets.iter().filter(|x| x.family == family).count();
+        pre.name = format!("{family} {n}");
+        self.settings.presets.push(pre);
+        self.settings.save();
+        cx.notify();
+    }
+
+    /// Puts a preset's options back and keeps them like any other choice.
+    fn apply_preset(&mut self, pre: &settings::Preset, cx: &mut Context<Self>) {
+        if let Some(q) = pre.quality {
+            self.options.picture.quality = q;
+        }
+        if pre.family == "Pictures" {
+            self.options.picture.max_side = pre.largest;
+            self.options.picture.metadata = match pre.metadata.as_deref() {
+                Some("noplace") => Metadata::KeepWithoutLocation,
+                Some("keep") => Metadata::Keep,
+                _ => Metadata::Remove,
+            };
+        }
+        if let Some(kbps) = pre.bitrate_kbps {
+            self.options.audio.bitrate_kbps = kbps;
+        }
+        if let Some(q) = pre.video_quality {
+            self.options.video.quality = defaults::video_of(q);
+        }
+        if pre.family == "Video" {
+            self.options.video.short_side = pre.video_size;
+        }
+        if let Some(all) = pre.all_pages {
+            self.options.pdf.all_pages = all;
+        }
+        self.keep_choice(cx);
+    }
+
     /// The options that matter for the picked file's family.
     fn options_panel(&self, family: Family, z: f32, p: Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut groups: Vec<AnyElement> = Vec::new();
+        groups.extend(self.preset_row(family, z, p, cx));
         if family == Family::Pictures {
             let current = self.options.picture.quality;
             let chips = [75u8, 85, 90, 95, 100]
@@ -1524,6 +1688,36 @@ impl Converter {
                 })
                 .collect();
             groups.push(option_group("Largest side", chips, z, p));
+            let current = self.options.picture.metadata;
+            let modes: [(Metadata, &str, &str); 3] = [
+                (Metadata::Remove, "rc-exif-strip", "Strip"),
+                (Metadata::KeepWithoutLocation, "rc-exif-noplace", "No place"),
+                (Metadata::Keep, "rc-exif-keep", "Keep"),
+            ];
+            let chips = modes
+                .iter()
+                .map(|&(mode, id, label)| {
+                    chip(id.to_string(), label, current == mode, !self.busy, z, p, cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.options.picture.metadata = mode;
+                        this.keep_choice(cx);
+                    }))
+                })
+                .collect();
+            groups.push(option_group("Metadata (camera notes)", chips, z, p));
+        }
+        if family == Family::Pdf {
+            let current = self.options.pdf.all_pages;
+            let pages: [(bool, &str, &str); 2] = [(false, "rc-pdfpage-first", "First page"), (true, "rc-pdfpage-all", "All pages")];
+            let chips = pages
+                .iter()
+                .map(|&(all, id, label)| {
+                    chip(id.to_string(), label, current == all, !self.busy, z, p, cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.options.pdf.all_pages = all;
+                        this.keep_choice(cx);
+                    }))
+                })
+                .collect();
+            groups.push(option_group("Page", chips, z, p));
         }
         if family == Family::Sound || family == Family::Video {
             let current = self.options.audio.bitrate_kbps;
@@ -2166,6 +2360,19 @@ impl Converter {
             .child(div().text_size(px(11.5 * z)).text_color(p.text_secondary).whitespace_nowrap().overflow_hidden().text_ellipsis().child(summary))
             .child(div().flex_1())
             .child(chip(
+                "rc-keys".to_string(),
+                "Keys",
+                self.keys_sheet,
+                !self.busy,
+                z,
+                p,
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.keys_sheet = !this.keys_sheet;
+                    this.panel = false;
+                    cx.notify();
+                }),
+            ))
+            .child(chip(
                 "rc-settings".to_string(),
                 "Settings",
                 self.panel,
@@ -2253,6 +2460,51 @@ impl Converter {
             })
             .child(div().w_full().text_size(px(10.5 * z)).text_color(p.text_secondary).child("New files that land in the folder join the list and convert as they arrive."));
 
+        let theme_choice = self.settings.theme.clone();
+        let preset_list: Vec<settings::Preset> = self.settings.presets.clone();
+        let presets_row: Option<AnyElement> = (!preset_list.is_empty()).then(|| {
+            let chips: Vec<AnyElement> = preset_list
+                .iter()
+                .map(|pre| {
+                    let name = pre.name.clone();
+                    let label = format!("{} x", pre.name);
+                    chip(format!("rc-unpreset-{}", pre.name), &label, false, true, z, p, cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.settings.presets.retain(|x| x.name != name);
+                        this.settings.save();
+                        cx.notify();
+                    }))
+                })
+                .collect();
+            option_group("Saved presets", chips, z, p)
+        });
+        let theme_row = {
+            const THEMES: [(&str, &str); 4] = [("system", "System"), ("light", "Light"), ("dark", "Dark"), ("black", "Black")];
+            let chips = THEMES
+                .iter()
+                .map(|&(id, label)| {
+                    let on = match (theme_choice.as_deref(), id) {
+                        (None, "system") => true,
+                        (Some(t), id) => t == id,
+                        _ => false,
+                    };
+                    let choice: Option<&'static str> = match id {
+                        "system" => None,
+                        other => Some(if other == "light" {
+                            "light"
+                        } else if other == "dark" {
+                            "dark"
+                        } else {
+                            "black"
+                        }),
+                    };
+                    chip(format!("rc-theme-{id}"), label, on, true, z, p, cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.set_theme(choice, window, cx);
+                    }))
+                })
+                .collect();
+            option_group("Theme", chips, z, p)
+        };
+
         let notify_on = self.settings.notify;
         let on_notify_off = cx.listener(|this, _: &ClickEvent, _, cx| {
             this.settings.notify = false;
@@ -2297,11 +2549,79 @@ impl Converter {
                     .child(chip("rc-panel-close".to_string(), "Done", false, true, z, p, close_chip)),
             )
             .child(self.where_row(z, p, cx))
+            .child(theme_row)
+            .children(presets_row)
             .child(watch_row)
             .child(notify_row);
 
         div()
             .id(ElementId::Name("rc-panel-back".into()))
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .rounded(px(layout::RADIUS + 2.0))
+            .bg(rgba(0x00000099))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(close_back)
+            .child(card)
+            .into_any_element()
+    }
+
+    /// The key sheet F1 opens: every shortcut the window answers, as the pair that goes
+    /// together (what you press, what it does). A click outside the card, Esc or Done closes it.
+    fn key_sheet(&self, z: f32, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        const ROWS: [(&str, &str); 8] = [
+            ("Enter", "Convert the selected file"),
+            ("Ctrl+O", "Add files"),
+            ("Up / Down", "Walk the list"),
+            ("Del", "Remove the selected file"),
+            ("Ctrl+.", "Cancel the batch"),
+            ("Ctrl+,", "Open or close Settings"),
+            ("Esc", "Close a panel, or cancel the batch"),
+            ("F1", "This sheet"),
+        ];
+        let close_done = cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.keys_sheet = false;
+            cx.notify();
+        });
+        let close_back = cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.keys_sheet = false;
+            cx.notify();
+        });
+        let swallow = cx.listener(|_, _: &ClickEvent, _, _| {});
+        let rows = ROWS.into_iter().map(|(keys, what)| {
+            h_flex()
+                .w_full()
+                .gap(px(10.0 * z))
+                .items_center()
+                .child(div().w(px(120.0 * z)).text_size(px(11.5 * z)).font_weight(FontWeight::SEMIBOLD).text_color(p.accent).child(keys))
+                .child(div().flex_1().text_size(px(11.5 * z)).text_color(p.text).child(what))
+        });
+        let card = v_flex()
+            .id(ElementId::Name("rc-keys-card".into()))
+            .w(px(430.0 * z))
+            .rounded(px(layout::RADIUS))
+            .border_1()
+            .border_color(p.border_strong)
+            .bg(p.window_bg)
+            .p(px(16.0 * z))
+            .gap(px(8.0 * z))
+            .on_click(swallow)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(8.0 * z))
+                    .child(div().text_size(px(15.0 * z)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("Keys"))
+                    .child(div().flex_1())
+                    .child(chip("rc-keys-close".to_string(), "Done", false, true, z, p, close_done)),
+            )
+            .children(rows);
+        div()
+            .id(ElementId::Name("rc-keys-back".into()))
             .absolute()
             .top(px(0.0))
             .left(px(0.0))
@@ -2398,6 +2718,7 @@ impl Render for Converter {
         };
 
         let settings_overlay: Option<AnyElement> = self.panel.then(|| self.settings_panel(z, p, cx));
+        let keys_overlay: Option<AnyElement> = self.keys_sheet.then(|| self.key_sheet(z, p, cx));
 
         let titlebar_bg = self.titlebar_bg();
         let bar_fg = p.text_secondary;
@@ -2409,6 +2730,38 @@ impl Render for Converter {
                 this.add_paths(paths.paths().to_vec(), cx)
             }))
             .on_action(cx.listener(|this, _: &ConvertSelected, window, cx| this.convert_selected(window, cx)))
+            .on_action(cx.listener(|this, _: &AddFiles, _, cx| this.add_files(cx)))
+            .on_action(cx.listener(|this, _: &MoveUp, _, cx| this.step(-1, cx)))
+            .on_action(cx.listener(|this, _: &MoveDown, _, cx| this.step(1, cx)))
+            .on_action(cx.listener(|this, _: &RemoveSelected, _, cx| {
+                if let Some(i) = this.selected {
+                    this.remove_file(i, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CancelBatch, _, cx| {
+                if this.busy {
+                    this.cancel_batch(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSettings, _, cx| {
+                this.panel = !this.panel;
+                this.keys_sheet = false;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &KeySheet, _, cx| {
+                this.keys_sheet = !this.keys_sheet;
+                this.panel = false;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &Escape, _, cx| {
+                if this.panel || this.keys_sheet {
+                    this.panel = false;
+                    this.keys_sheet = false;
+                    cx.notify();
+                } else if this.busy {
+                    this.cancel_batch(cx);
+                }
+            }))
             .child(
                 v_flex()
                     .id(ElementId::Name("rc-root".into()))
@@ -2438,5 +2791,6 @@ impl Render for Converter {
             .children(drop_overlay)
             .children(land_overlay)
             .children(settings_overlay)
+            .children(keys_overlay)
     }
 }

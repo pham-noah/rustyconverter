@@ -12,7 +12,9 @@ store passes.
 
 | Family | From | To |
 |---|---|---|
-| Pictures | PNG, JPEG, WebP, GIF, BMP, TIFF, ICO, QOI, HEIC/HEIF, AVIF, camera RAW (NEF, CR2, ARW ...) and more | JPEG, PNG, WebP, AVIF, JPEG XL, TIFF, BMP, GIF, ICO, QOI |
+| Pictures | PNG, JPEG, WebP, GIF, BMP, TIFF, ICO, QOI, SVG, HEIC/HEIF, AVIF, camera RAW (NEF, CR2, ARW ...) and more | JPEG, PNG, WebP, AVIF, JPEG XL, TIFF, BMP, GIF, ICO, QOI, PDF |
+| PDF | PDF (first page, or every page) | JPEG, PNG, WebP, AVIF, JPEG XL, TIFF, BMP, GIF, ICO, QOI |
+| Data | YAML, TOML | JSON, YAML, TOML |
 | Video | MP4, M4V, MOV, MKV, AVI, WMV, WebM, MPG, M2TS, MTS, MXF ... | MP4 (H.264; HEVC and AV1 where the PC's encoder has them), MP3, AAC (M4A), WAV, GIF, one frame as PNG or JPEG |
 | Sound | MP3, AAC/M4A, ALAC, FLAC, WAV, AIFF, Ogg Vorbis, Opus | MP3, AAC (M4A), FLAC, WAV |
 | Text | TXT, Markdown, HTML | TXT, Markdown, HTML, PDF, DOCX |
@@ -29,7 +31,14 @@ one file down and not the window.
 
 The options that matter for the files you picked show up under the list:
 
-- Pictures: quality (75 to 100) and the largest side (original, 1280, 1920, 2560, 3840).
+- Pictures: quality (75 to 100), the largest side (original, 1280, 1920, 2560, 3840), and what
+  happens to the camera notes: Strip (the default), No place (keep the notes but drop the
+  location), or Keep. The camera's own turn is always applied, so a photo taken sideways comes
+  out upright.
+- PDF: first page or all pages.
+- Saved presets for the family sit in the Presets row. Save pictures (or sound, video, PDF) keeps
+  the options on screen as `Pictures 1`; clicking the chip later puts them back. Settings lists
+  every saved preset and removes one when its chip is clicked.
 - Sound and video: bitrate for MP3 and M4A (128, 192, 256, 320 kbps).
 - Video: quality and resolution (original, 1080p, 720p, 480p).
 - Tables: comma or semicolon as the CSV separator, and indented or one-line JSON.
@@ -70,17 +79,34 @@ leaves the original alone.
 The choices you make are kept between launches, in `%APPDATA%\rustyconverter` beside
 `defaults.json`:
 
-- `settings.json` holds the Save row, the If it is there row, the watched folder and
-  Notifications. The Settings button in the footer opens a small panel over the window where all
-  four can be changed. The watched folder takes new files as they land: each one joins the list
-  and converts by the formats picked now. Results the window wrote itself are never taken for
-  arrivals, so a folder that is also the output folder cannot loop.
+- `settings.json` holds the Save row, the If it is there row, the Theme, the saved presets, the
+  watched folder and Notifications. The Settings button in the footer opens a small panel over
+  the window where all of them can be changed. The watched folder takes new files as they land:
+  each one joins the list and converts by the formats picked now. Results the window wrote itself
+  are never taken for arrivals, so a folder that is also the output folder cannot loop.
 - `session.json` holds the file list and the selected row. Open the window with nothing given and
   the queue from the last launch comes back; files that are no longer on disk drop out quietly,
   and an empty list removes the file.
 
 With Notifications on, a batch that took more than a few seconds ends with a Windows toast
 saying how it went, like `1 file converted.` or `3 converted, 1 failed.`
+
+## Keys
+
+The window answers to the keyboard as well as the mouse:
+
+| Keys | What it does |
+|---|---|
+| Enter | Convert the selected file |
+| Ctrl+O | Add files |
+| Up / Down | Walk the list |
+| Del | Remove the selected file |
+| Ctrl+. | Cancel the batch |
+| Ctrl+, | Open or close Settings |
+| Esc | Close a panel, or cancel the batch |
+| F1 | The key sheet, the same list over the window |
+
+The Keys button beside Settings opens the same sheet.
 
 ## Install
 
@@ -99,9 +125,24 @@ rustyconverter --to <fmt> -r <folders>  walk the folders for the files the conve
 rustyconverter --to <fmt> --out <dir>   put the results in this folder, mirroring the folders
                                         given; a file named by itself lands in <dir>
 --overwrite keep|replace|recycle        what happens to a file already at the result's name
+--quality <1-100>                       picture quality for the lossy formats (default 90)
+--largest-side <px|original>            shrink a picture so no side is longer than this
+--metadata strip|noplace|keep           what EXIF goes into the result (default strip)
+--bitrate <kbps>                        MP3, M4A and the like (default 192)
+--video-quality low|medium|high         video and GIF quality (default medium)
+--video-size <short side|original>      shrink a video so its shortest side is this (1080, 720)
+--page <n>, --all-pages                 which page of a PDF to draw (default 1) or every page
+--combine                               several pictures as one multi-page PDF (with --to pdf)
+--dry-run                               print what would be written, write nothing
+--json                                  one object at the end: ok, dry, outcomes, failed
+--quiet                                 print nothing on success
+rustyconverter targets <files>          what each file can become, one format a line
 rustyconverter --version                print the version
 rustyconverter --help                   this text
 ```
+
+`--to` takes a comma list too: `--to jpg,webp` writes each format named. The exit code is 0 when
+everything converted, 1 when any file failed, and 2 when the arguments make no sense.
 
 ## Build
 

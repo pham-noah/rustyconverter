@@ -10,11 +10,16 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, ensure};
+use image::ImageDecoder as _;
 use rf_convert::audio::{self, AudioReader, PcmSink};
 use rf_convert::video::{self, VideoTarget};
 use rf_convert::{
     AudioFormat, AudioOptions, DocFormat, Picture, PictureFormat, PictureOptions, TableFormat, TableOptions, TextFormat, VideoOptions,
 };
+
+mod data;
+
+pub use data::DataFormat;
 
 pub const ID: &str = "rustyconverter";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -47,6 +52,7 @@ pub enum Target {
     Picture(PictureFormat),
     Text(TextFormat),
     Table(TableFormat),
+    Data(DataFormat),
     Audio(AudioFormat),
     Document(DocFormat),
     Video(VideoTarget),
@@ -60,6 +66,7 @@ impl Target {
             Target::Picture(f) => f.ext(),
             Target::Text(f) => f.ext(),
             Target::Table(f) => f.ext(),
+            Target::Data(f) => f.ext(),
             Target::Audio(f) => f.ext(),
             Target::Document(f) => f.ext(),
             Target::Video(f) => f.ext(),
@@ -73,6 +80,7 @@ impl Target {
             Target::Picture(f) => f.label(),
             Target::Text(f) => f.label(),
             Target::Table(f) => f.label(),
+            Target::Data(f) => f.label(),
             Target::Audio(f) => f.label(),
             Target::Document(f) => f.label(),
             Target::Video(f) => f.label(),
@@ -99,6 +107,8 @@ pub enum Family {
     Video,
     Text,
     Tables,
+    Data,
+    Pdf,
     Sound,
     Archives,
 }
@@ -111,6 +121,8 @@ impl Family {
             Family::Video => "Video",
             Family::Text => "Text",
             Family::Tables => "Tables",
+            Family::Data => "Data",
+            Family::Pdf => "PDF",
             Family::Sound => "Sound",
             Family::Archives => "Archives",
         }
@@ -134,6 +146,19 @@ pub struct Converted {
     pub notes: Vec<String>,
 }
 
+/// How a PDF is turned into pictures: one page (`page`, counting from 1) or every page at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PdfOptions {
+    pub page: u32,
+    pub all_pages: bool,
+}
+
+impl Default for PdfOptions {
+    fn default() -> Self {
+        PdfOptions { page: 1, all_pages: false }
+    }
+}
+
 /// How the formats are written, family by family. The defaults are what a plain click does.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Options {
@@ -141,6 +166,7 @@ pub struct Options {
     pub audio: AudioOptions,
     pub table: TableOptions,
     pub video: VideoOptions,
+    pub pdf: PdfOptions,
 }
 
 /// The archive suffixes the converter takes as sources, as rustyfiles' file list does.
@@ -163,12 +189,16 @@ pub fn is_archive(path: &Path) -> bool {
 /// The family a single file belongs to, by its extension alone.
 pub fn family_of(path: &Path) -> Option<Family> {
     let ext = rf_convert::ext_of(path);
-    if rf_convert::is_picture(&ext) {
+    if rf_convert::is_picture(&ext) || ext == "svg" {
         Some(Family::Pictures)
     } else if video::is_video(&ext) {
         Some(Family::Video)
     } else if TextFormat::of_ext(&ext).is_some() || rf_convert::is_document_source(&ext) {
         Some(Family::Text)
+    } else if DataFormat::reads(&ext) {
+        Some(Family::Data)
+    } else if ext == "pdf" {
+        Some(Family::Pdf)
     } else if TableFormat::reads(&ext) {
         Some(Family::Tables)
     } else if rf_convert::is_audio(&ext) {
@@ -194,10 +224,29 @@ pub fn targets_for_caps(paths: &[PathBuf], caps: Caps) -> Vec<Target> {
     let exts: Vec<String> = paths.iter().map(|p| rf_convert::ext_of(p)).collect();
     let refs: Vec<&str> = exts.iter().map(String::as_str).collect();
 
-    // Pictures first, as rustyfiles does: every one at once must be a picture.
-    let pictures = rf_convert::picture_targets(refs.iter().copied());
+    // Pictures first, as rustyfiles does: every one at once must be a picture. An SVG counts as
+    // one (resvg draws it) and every picture can also become a PDF.
+    let any_svg = refs.contains(&"svg");
+    let as_picture: Vec<&str> = refs.iter().map(|e| if *e == "svg" { "png" } else { *e }).collect();
+    let mut pictures = rf_convert::picture_targets(as_picture.iter().copied());
+    if any_svg && !pictures.contains(&PictureFormat::Png) {
+        pictures.push(PictureFormat::Png);
+    }
     if !pictures.is_empty() {
-        return pictures.into_iter().map(Target::Picture).collect();
+        let mut out: Vec<Target> = pictures.into_iter().map(Target::Picture).collect();
+        out.push(Target::Document(DocFormat::Pdf));
+        return out;
+    }
+
+    // a PDF page is drawn as a picture: every picture format it can be written to
+    if refs.iter().all(|e| *e == "pdf") {
+        return PictureFormat::ALL.into_iter().map(Target::Picture).collect();
+    }
+
+    // YAML and TOML: JSON, each other, through one value
+    let data = data::data_targets(refs.iter().copied());
+    if !data.is_empty() {
+        return data.into_iter().map(Target::Data).collect();
     }
 
     // Video: only when every file is a video and the PC has the encoders the targets need.
@@ -386,13 +435,17 @@ pub fn convert_file_controlled(
         return Err(anyhow!("{} was cancelled", source.display()));
     }
     let done = match target {
-        Target::Picture(format) => convert_picture(source, format, &options.picture, progress)?,
+        Target::Picture(format) => convert_picture(source, format, options, progress)?,
         Target::Text(format) => {
             let file = rf_convert::convert_text_file(source, format)?;
             Converted { files: vec![file], notes: Vec::new() }
         }
         Target::Table(format) => {
             let files = rf_convert::convert_table_file(source, format, &options.table)?;
+            Converted { files, notes: Vec::new() }
+        }
+        Target::Data(format) => {
+            let files = data::convert_data(source, format)?;
             Converted { files, notes: Vec::new() }
         }
         Target::Audio(format) => convert_audio(source, format, &options.audio, progress, cancel)?,
@@ -407,28 +460,163 @@ pub fn convert_file_controlled(
     Ok(done)
 }
 
-/// Decodes with the `image` crate (rustyfiles asks Windows' codecs through `rf-win`), then hands
-/// the pixels to rustyfiles' encoder so the output matches what rustyfiles itself would write.
-fn convert_picture(source: &Path, format: PictureFormat, options: &PictureOptions, progress: &mut dyn FnMut(f32)) -> Result<Converted> {
-    let opened = image::ImageReader::open(source)
+/// Turns a source into RGBA pixels the encoders take: an SVG is drawn with resvg, a PDF page is
+/// rendered with hayro, and every other picture is decoded with the `image` crate with the
+/// camera's EXIF turn applied so the pixels come out upright.
+fn decode_rgba(source: &Path, progress: &mut dyn FnMut(f32)) -> Result<(u32, u32, Vec<u8>)> {
+    let ext = rf_convert::ext_of(source);
+    if ext == "svg" {
+        let bytes = std::fs::read(source).with_context(|| format!("{} cannot be opened", source.display()))?;
+        progress(0.5);
+        return raster_svg(&bytes, 1024).with_context(|| format!("{} cannot be drawn", source.display()));
+    }
+    let reader = image::ImageReader::open(source)
         .with_context(|| format!("{} cannot be opened", source.display()))?
         .with_guessed_format()
         .with_context(|| format!("{} cannot be read", source.display()))?;
-    let decoded = opened.decode().with_context(|| format!("{} cannot be decoded as a picture", source.display()))?;
+    let mut decoder = reader.into_decoder().with_context(|| format!("{} cannot be decoded as a picture", source.display()))?;
+    let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut decoded = image::DynamicImage::from_decoder(decoder).with_context(|| format!("{} cannot be decoded as a picture", source.display()))?;
+    decoded.apply_orientation(orientation);
     progress(0.35);
     let rgba = decoded.to_rgba8();
     let (width, height) = rgba.dimensions();
-    let bytes = rf_convert::encode_picture(
-        Picture { width, height, rgba: rgba.as_raw() },
-        format,
-        options,
-    )
-    .with_context(|| format!("{} cannot be written as {}", source.display(), format.label()))?;
-    progress(0.8);
+    Ok((width, height, rgba.into_raw()))
+}
+
+/// An SVG drawn to RGBA with resvg, its longest side scaled to `long`.
+fn raster_svg(bytes: &[u8], long: u32) -> Result<(u32, u32, Vec<u8>)> {
+    let tree = usvg::Tree::from_data(bytes, &usvg::Options::default()).map_err(|e| anyhow!("not valid SVG: {e}"))?;
+    let size = tree.size();
+    let (w, h) = (size.width().max(1.0), size.height().max(1.0));
+    let scale = long as f32 / w.max(h);
+    let (pw, ph) = (((w * scale).round() as u32).max(1), ((h * scale).round() as u32).max(1));
+    let mut pixmap = tiny_skia::Pixmap::new(pw, ph).ok_or_else(|| anyhow!("the SVG is too large to draw"))?;
+    resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+    // (resvg's pixels are premultiplied; the encoders want straight colour)
+    let mut rgba = Vec::with_capacity((pw * ph * 4) as usize);
+    for p in pixmap.data().chunks_exact(4) {
+        let a = p[3];
+        if a == 0 {
+            rgba.extend_from_slice(&[0, 0, 0, 0]);
+        } else {
+            let k = 255.0 / f32::from(a);
+            rgba.extend_from_slice(&[
+                (f32::from(p[0]) * k).round().min(255.0) as u8,
+                (f32::from(p[1]) * k).round().min(255.0) as u8,
+                (f32::from(p[2]) * k).round().min(255.0) as u8,
+                a,
+            ]);
+        }
+    }
+    Ok((pw, ph, rgba))
+}
+
+/// One page of a PDF drawn at 150 dots an inch on a white page, or sized so its longest side is
+/// `long` when the picture options ask for one.
+fn render_pdf_page(data: Vec<u8>, page_number: usize, long: Option<u32>) -> Result<(u32, u32, Vec<u8>)> {
+    use hayro::{hayro_interpret::InterpreterSettings, PixmapSettings, RenderCache, RenderSettings};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let pdf = catch_unwind(AssertUnwindSafe(|| hayro::hayro_syntax::Pdf::new(data)))
+        .map_err(|_| anyhow!("the PDF renderer crashed on this file"))?
+        .map_err(|e| anyhow!("could not be opened as a PDF (encrypted or damaged?): {e:?}"))?;
+    let pages = pdf.pages();
+    let Some(page) = pages.get(page_number - 1) else {
+        return Err(anyhow!("the PDF has {} page{}, page {page_number} does not exist", pages.len(), if pages.len() == 1 { "" } else { "s" }));
+    };
+    let (w, h) = page.render_dimensions();
+    let longest = w.max(h).max(1.0);
+    let scale = match long {
+        Some(m) => m as f32 / longest,
+        None => 150.0 / 72.0,
+    }
+    .min(16000.0 / longest);
+    let settings = PixmapSettings { x_scale: scale, y_scale: scale, bg_color: hayro::vello_cpu::color::palette::css::WHITE };
+    let pixmap = catch_unwind(AssertUnwindSafe(|| {
+        hayro::render(page, &RenderCache::new(), &InterpreterSettings::default(), &RenderSettings::default(), &settings)
+    }))
+    .map_err(|_| anyhow!("the PDF renderer crashed on page {page_number}"))?;
+    let (pw, ph) = (pixmap.width() as u32, pixmap.height() as u32);
+    // (on an opaque white page every pixel is opaque, so the premultiplied buffer is straight)
+    Ok((pw, ph, pixmap.data_as_u8_slice().to_vec()))
+}
+
+/// Decodes with `image` (and resvg, hayro, for SVG and PDF pages), then hands the pixels to
+/// rustyfiles' encoder so the output matches what rustyfiles itself would write. EXIF notes go
+/// along the way `options.picture.metadata` asks; the turn is always applied and never kept.
+fn convert_picture(source: &Path, format: PictureFormat, options: &Options, progress: &mut dyn FnMut(f32)) -> Result<Converted> {
+    let picture = &options.picture;
     let dir = source.parent().ok_or_else(|| anyhow!("{} has no folder", source.display()))?;
+    let ext = rf_convert::ext_of(source);
+
+    if ext == "pdf" {
+        let data = std::fs::read(source).with_context(|| format!("{} cannot be opened", source.display()))?;
+        let count = {
+            let pdf = hayro::hayro_syntax::Pdf::new(data.clone()).map_err(|e| anyhow!("{}: could not be opened as a PDF: {e:?}", source.display()))?;
+            pdf.pages().len()
+        };
+        if count == 0 {
+            return Err(anyhow!("{} has no pages", source.display()));
+        }
+        let base = rf_convert::target_name(source, format.ext());
+        let first = options.pdf.page.clamp(1, count as u32) as usize;
+        let pages: Vec<usize> = if options.pdf.all_pages { (1..=count).collect() } else { vec![first] };
+        let mut files = Vec::with_capacity(pages.len());
+        for (i, n) in pages.iter().enumerate() {
+            let (w, h, rgba) = render_pdf_page(data.clone(), *n, picture.max_side)?;
+            progress(0.4 + 0.6 * (i + 1) as f32 / pages.len() as f32);
+            let bytes = rf_convert::encode_picture(Picture { width: w, height: h, rgba: &rgba }, format, picture)
+                .with_context(|| format!("{} page {n} cannot be written as {}", source.display(), format.label()))?;
+            let name = if i == 0 { base.clone() } else { numbered_name(&base, *n, format.ext()) };
+            let path = rf_convert::write_new(dir, &name, &bytes).with_context(|| format!("{} cannot be written", dir.join(&name).display()))?;
+            files.push(path);
+        }
+        return Ok(Converted { files, notes: Vec::new() });
+    }
+
+    let (width, height, rgba) = decode_rgba(source, progress)?;
+    let note = rf_convert::read_exif(source).and_then(|raw| rf_convert::prepare_exif(&raw, picture.metadata));
+    progress(0.6);
+    let bytes = match rf_convert::read_deep(source) {
+        Some(deep) if matches!(format, PictureFormat::Png | PictureFormat::Tiff) => rf_convert::encode_deep(&deep, format, picture, note.as_deref())
+            .with_context(|| format!("{} cannot be written as {}", source.display(), format.label()))?,
+        _ => rf_convert::encode_picture_with(Picture { width, height, rgba: &rgba }, format, picture, note.as_deref())
+            .with_context(|| format!("{} cannot be written as {}", source.display(), format.label()))?,
+    };
+    progress(0.85);
     let name = rf_convert::target_name(source, format.ext());
     let path = rf_convert::write_new(dir, &name, &bytes).with_context(|| format!("{} cannot be written", dir.join(&name).display()))?;
     Ok(Converted { files: vec![path], notes: Vec::new() })
+}
+
+/// `a-002.png` for the second page of a PDF: three digits so the pages sort in order.
+fn numbered_name(base: &str, page: usize, ext: &str) -> String {
+    let stem = Path::new(base).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| base.to_string());
+    format!("{stem}-{page:03}.{ext}")
+}
+
+/// One picture decoded to RGBA the same way a conversion decodes it (the camera's turn applied,
+/// an SVG drawn at 1024 px on its longest side): for the combined PDF, which builds its pages
+/// itself.
+pub fn decode_single(source: &Path, _options: &Options) -> Result<(u32, u32, Vec<u8>)> {
+    decode_rgba(source, &mut |_| {})
+}
+
+/// Several pictures as one multi-page PDF, a page each in the order given. Pictures are added
+/// one at a time so a long list never waits in memory together; JPEGs are stored as JPEG (on
+/// white where they are see-through) and everything else keeps every pixel, transparency
+/// included.
+pub fn images_to_pdf(paths: &[PathBuf]) -> Result<Vec<u8>> {
+    ensure!(!paths.is_empty(), "nothing to combine");
+    let mut book = rf_convert::PicturePdf::new();
+    for path in paths {
+        let ext = rf_convert::ext_of(path);
+        ensure!(rf_convert::is_picture(&ext) || ext == "svg", "{}: only pictures go into the PDF", path.display());
+        let (w, h, rgba) = decode_rgba(path, &mut |_| {})?;
+        let lossless = !matches!(ext.as_str(), "jpg" | "jpeg");
+        book.add(&rgba, w, h, lossless, 90).with_context(|| format!("{} cannot go into the PDF", path.display()))?;
+    }
+    Ok(book.finish("RustyConverter"))
 }
 
 fn convert_audio(
@@ -506,11 +694,15 @@ mod tests {
     #[test]
     fn pictures_offer_every_other_picture_format() {
         let targets = targets_for(&paths(&["a.png"]));
-        assert_eq!(targets.len(), PictureFormat::ALL.len() - 1);
-        assert!(targets.iter().all(|t| matches!(t, Target::Picture(_))));
+        let pictures: Vec<Target> = targets.iter().copied().filter(|t| matches!(t, Target::Picture(_))).collect();
+        assert_eq!(pictures.len(), PictureFormat::ALL.len() - 1);
+        assert_eq!(targets.last(), Some(&Target::Document(DocFormat::Pdf)), "pictures can also become a PDF");
         assert!(!targets.contains(&Target::Picture(PictureFormat::Png)), "the source's own format is left out");
         assert!(targets_for(&paths(&["a.png", "b.jpg"])).contains(&Target::Picture(PictureFormat::Png)));
         assert!(!targets_for(&paths(&["a.png", "b.txt"])).iter().any(|t| matches!(t, Target::Picture(_))));
+        let svg = targets_for(&paths(&["icon.svg"]));
+        assert!(svg.contains(&Target::Picture(PictureFormat::Png)), "an SVG is drawn to PNG");
+        assert!(svg.contains(&Target::Document(DocFormat::Pdf)));
     }
 
     #[test]
