@@ -17,8 +17,25 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # The tests and clippy run first: a tag only gets its release when the tree is green.
+  test:
+    name: test and clippy
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Test the core and the app
+        run: cargo test --workspace --locked
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
   windows:
     name: zip and publish
+    needs: test
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -36,8 +53,15 @@ jobs:
           echo "name=$V" >> "$GITHUB_OUTPUT"
           echo "building $V"
 
+      - name: The tag is the version in Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF_NAME" = "v${{ steps.ver.outputs.name }}" || { echo "the tag $GITHUB_REF_NAME is not v${{ steps.ver.outputs.name }}"; exit 1; }
+
       - name: Build the release binary
-        run: cargo build --release -p rustyconverter
+        run: cargo build --release --locked -p rustyconverter
 
       - name: Binary answers
         shell: bash
