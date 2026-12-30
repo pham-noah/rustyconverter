@@ -8,6 +8,10 @@ It wears RustyFiles' own converter (`rf-convert`, MIT) and its HyperGlass window
 RustyFiles' appearance file (`look.json`) and the `--theme` and `--lang` arguments the add-on
 store passes.
 
+<img src="docs/readme/dark.png" alt="RustyConverter in the dark theme">
+
+<img src="docs/readme/light.png" alt="RustyConverter in the light theme">
+
 ## What it converts
 
 | Family | From | To |
