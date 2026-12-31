@@ -94,6 +94,14 @@ pub fn parse_hex(text: &str) -> Option<u32> {
 }
 
 impl Palette {
+    /// A hair stronger than [`Self::accent`], for a hovered primary control: lighter on a dark
+    /// ground so the fill lifts, darker on a light one so the fill deepens.
+    pub fn accent_hot(&self) -> Hsla {
+        let mut c = self.accent;
+        c.l = if self.dark { (c.l + 0.06).min(1.0) } else { (c.l - 0.06).max(0.0) };
+        c
+    }
+
     pub fn light() -> Self {
         Self::light_accent(0x0F766E)
     }

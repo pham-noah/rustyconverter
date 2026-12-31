@@ -60,6 +60,12 @@ mod layout {
     pub const SWEEP_MS: u64 = 1300;
     /// How long the accent ring from a fresh drop washes out over the window.
     pub const LAND_MS: u64 = 460;
+    /// A press: the control sinks in this fast, then settles back a touch slower with a small
+    /// overshoot, the way a physical key does.
+    pub const PRESS_MS: u64 = 90;
+    pub const REBOUND_MS: u64 = 260;
+    /// A panel card settling in over the window.
+    pub const SHEET_MS: u64 = 190;
 }
 
 // The keyboard set: Enter converts, and the rest walk the list, add and remove files, cancel,
@@ -488,46 +494,35 @@ fn app_icon() -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
 }
 
-/// One clickable button, drawn like rustyfiles' own.
-fn button(
-    id: &'static str,
-    label: &str,
-    primary: bool,
-    enabled: bool,
-    z: f32,
-    p: Palette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let (fg, bg) = if primary { (p.accent_text, p.accent) } else { (p.text, p.hover) };
-    let base = div()
-        .id(ElementId::Name(id.into()))
-        .h(px(layout::BUTTON_H * z))
-        .px(px(11.0 * z))
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(6.0 * z))
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(if primary { p.accent } else { p.border_strong })
-        .bg(bg)
-        .text_color(fg)
-        .text_size(px(12.5 * z))
-        .whitespace_nowrap()
-        .cursor_pointer();
-    let base = if enabled {
-        base.tab_index(0).focus_visible(move |s| s.border_color(p.accent)).on_click(on_click)
-    } else {
-        base.opacity(0.45)
-    };
-    base.child(label.to_string()).into_any_element()
-}
-
 /// Backs up a little before it settles, for the tick that lands on a finished conversion.
 fn ease_out_back(t: f32) -> f32 {
     const C1: f32 = 1.70158;
     const C3: f32 = C1 + 1.0;
     1.0 + C3 * (t - 1.0).powi(3) + C1 * (t - 1.0).powi(2)
+}
+
+/// A press that sinks under the pointer on the way down and settles back with a touch of
+/// overshoot on release. `down` comes from the view's press state, so an interrupt (leaving the
+/// control mid-press) lands on the other curve from wherever the first one got to.
+fn press_fx<E: Styled + IntoElement + 'static>(el: E, key: &str, down: bool, z: f32) -> AnyElement {
+    let sink = 1.2 * z;
+    let dim = 0.14;
+    let id = ElementId::Name(format!("rc-press-{key}-{}", usize::from(down)).into());
+    if down {
+        el.with_animation(
+            id,
+            Animation::new(Duration::from_millis(layout::PRESS_MS)).with_easing(ease_out_quint()),
+            move |el, t| el.opacity(1.0 - dim * t).mt(px(sink * t)),
+        )
+        .into_any_element()
+    } else {
+        el.with_animation(
+            id,
+            Animation::new(Duration::from_millis(layout::REBOUND_MS)).with_easing(ease_out_back),
+            move |el, t| el.opacity(((1.0 - dim) + dim * t).min(1.0)).mt(px(sink * (1.0 - t))),
+        )
+        .into_any_element()
+    }
 }
 
 /// A bar of accent light that sweeps left to right forever, for work in progress: the same
@@ -570,105 +565,6 @@ fn progress_bar(p: Palette, z: f32, fraction: f32) -> AnyElement {
         .bg(Hsla { a: 0.16, ..a })
         .child(div().h_full().w(relative(f)).rounded(px(1.0)).bg(a))
         .into_any_element()
-}
-
-/// The big action on the action bar: what the window will do, and how to do it from the keyboard.
-/// While it works the label stays on the accent and a band of light runs across the face; a
-/// press then cancels the batch.
-fn go_button(
-    label: &str,
-    hint: &str,
-    enabled: bool,
-    busy: bool,
-    z: f32,
-    p: Palette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let base = h_flex()
-        .id(ElementId::Name("rc-go".into()))
-        .relative()
-        .overflow_hidden()
-        .h(px(layout::GO_H * z))
-        .px(px(15.0 * z))
-        .items_center()
-        .gap(px(8.0 * z))
-        .rounded(px(9.0))
-        .bg(p.accent)
-        .text_color(p.accent_text)
-        .text_size(px(13.0 * z))
-        .font_weight(FontWeight::SEMIBOLD)
-        .whitespace_nowrap()
-        .child(label.to_string())
-        .when(busy, |d| {
-            let ink = p.accent_text;
-            let clear = Hsla { a: 0.0, ..ink };
-            d.child(
-                div()
-                    .absolute()
-                    .top(px(0.0))
-                    .left(px(0.0))
-                    .h_full()
-                    .w(relative(0.45))
-                    .bg(linear_gradient(90., linear_color_stop(clear, 0.0), linear_color_stop(Hsla { a: 0.42, ..ink }, 1.0)))
-                    .with_animation(
-                        ElementId::Name("rc-go-sheen".into()),
-                        Animation::new(Duration::from_millis(950)).repeat(),
-                        move |el, d| el.ml(relative(d * 1.45 - 0.45)),
-                    ),
-            )
-        })
-        .when(!hint.is_empty(), |d| {
-            d.child(
-                div()
-                    .px(px(5.0 * z))
-                    .py(px(1.0 * z))
-                    .rounded(px(4.0))
-                    .bg(rgba(0x00000038))
-                    .text_size(px(9.5 * z))
-                    .font_weight(FontWeight::NORMAL)
-                    .child(hint.to_string()),
-            )
-        });
-    let base = if enabled || busy {
-        base.cursor_pointer()
-            .tab_index(0)
-            .focus_visible(move |s| s.border_1().border_color(p.text))
-            .on_click(on_click)
-    } else {
-        base.opacity(0.4)
-    };
-    base.into_any_element()
-}
-
-/// A small pill: one format the picked file can become, or one choice of an option.
-fn chip(
-    id: String,
-    label: &str,
-    picked: bool,
-    enabled: bool,
-    z: f32,
-    p: Palette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let base = div()
-        .id(ElementId::Name(id.into()))
-        .h(px(layout::CHIP_H * z))
-        .px(px(10.0 * z))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(7.0))
-        .border_1()
-        .border_color(if picked { p.accent } else { p.border_strong })
-        .bg(if picked { p.selection } else { p.hover })
-        .text_size(px(12.0 * z))
-        .text_color(p.text)
-        .whitespace_nowrap()
-        .tab_index(0)
-        .focus_visible(move |s| s.border_color(p.accent))
-        .cursor_pointer();
-    let base = if enabled { base.on_click(on_click) } else { base.opacity(0.45) };
-    base.child(label.to_string()).into_any_element()
 }
 
 /// A caption and its pills.
@@ -758,6 +654,9 @@ pub struct Converter {
     leaving: Option<PathBuf>,
     /// A drag is over the window right now.
     drag_hot: bool,
+    /// The control the pointer is held down on (its element id): the press sinks while it is
+    /// set and settles back when it clears.
+    pressed: Option<SharedString>,
     /// When the last drag movement was seen, so the glow goes away if the drag leaves the window.
     drag_last: Option<std::time::Instant>,
     /// The watchdog that clears the glow is running.
@@ -854,6 +753,7 @@ impl Converter {
             icon: app_icon(),
             leaving: None,
             drag_hot: false,
+            pressed: None,
             drag_last: None,
             drag_watch: false,
             drag_seq: 0,
@@ -1120,21 +1020,26 @@ impl Converter {
         if self.files.len() > before {
             // the drop landed: a ring of accent washes out over the window while the new rows
             // slide in and flash
-            self.land_seq = self.land_seq.wrapping_add(1);
-            self.land = Some(self.land_seq);
-            let seq = self.land_seq;
-            cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(Duration::from_millis(layout::LAND_MS + 40)).await;
-                let _ = this.update(cx, |this, cx| {
-                    if this.land == Some(seq) {
-                        this.land = None;
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
+            self.pulse_ring(cx);
         }
         cx.notify();
+    }
+
+    /// The accent ring that answers a change to the window: it washes out once, then lets go.
+    fn pulse_ring(&mut self, cx: &mut Context<Self>) {
+        self.land_seq = self.land_seq.wrapping_add(1);
+        self.land = Some(self.land_seq);
+        let seq = self.land_seq;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(layout::LAND_MS + 40)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.land == Some(seq) {
+                    this.land = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn add_files(&mut self, cx: &mut Context<Self>) {
@@ -1510,7 +1415,7 @@ impl Converter {
             }
             let outcome = work.await;
             let _ = this.update_in(cx, |this, _, cx| {
-                this.finish_batch(outcome);
+                this.finish_batch(outcome, cx);
                 cx.notify();
             });
         })
@@ -1553,8 +1458,9 @@ impl Converter {
     }
 
     /// The batch is over: what was never begun or cut short reads Stopped, and the lines land.
-    /// When notifications are on and the batch took a while, a toast says how it went.
-    fn finish_batch(&mut self, outcome: (Vec<String>, Vec<String>)) {
+    /// When notifications are on and the batch took a while, a toast says how it went. A
+    /// finished conversion answers with the accent ring, the same pulse a drop gives.
+    fn finish_batch(&mut self, outcome: (Vec<String>, Vec<String>), cx: &mut Context<Self>) {
         let (made, failed) = outcome;
         let ran = self.batch_started.map(|t| t.elapsed()).unwrap_or_default();
         self.busy = false;
@@ -1587,6 +1493,9 @@ impl Converter {
         }
         if !failed.is_empty() {
             self.error = Some(failed.join("\n"));
+        }
+        if !self.results.is_empty() {
+            self.pulse_ring(cx);
         }
     }
 
@@ -1634,6 +1543,215 @@ impl Converter {
 
     // ------------------------------------------------------------------ the parts ----
 
+    /// Whether the pointer is held down on the control with this key.
+    fn is_down(&self, key: &str) -> bool {
+        self.pressed.as_deref() == Some(key)
+    }
+
+    /// A control went down under the pointer: it sinks until the pointer lifts.
+    fn hold(&mut self, key: SharedString, cx: &mut Context<Self>) {
+        if self.pressed.as_ref() != Some(&key) {
+            self.pressed = Some(key);
+            cx.notify();
+        }
+    }
+
+    /// The pointer lifted, on the control or off it: the press settles back.
+    fn let_go(&mut self, key: &str, cx: &mut Context<Self>) {
+        if self.pressed.as_deref() == Some(key) {
+            self.pressed = None;
+            cx.notify();
+        }
+    }
+
+    /// One clickable button, drawn like rustyfiles' own. It answers on the way down and
+    /// settles back on the way up.
+    #[allow(clippy::too_many_arguments)]
+    fn button(
+        &self,
+        id: &'static str,
+        label: &str,
+        primary: bool,
+        enabled: bool,
+        z: f32,
+        p: Palette,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> AnyElement {
+        let key: SharedString = id.into();
+        let down = self.is_down(&key);
+        let (fg, bg) = if primary { (p.accent_text, p.accent) } else { (p.text, p.hover) };
+        let base = div()
+            .id(ElementId::Name(id.into()))
+            .h(px(layout::BUTTON_H * z))
+            .px(px(11.0 * z))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(6.0 * z))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(if primary { p.accent } else { p.border_strong })
+            .bg(bg)
+            .text_color(fg)
+            .text_size(px(12.5 * z))
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .when(enabled, move |d| d.hover(move |s| s.bg(if primary { p.accent_hot() } else { p.pressed })));
+        let base = if enabled {
+            let down_key = key.clone();
+            let up_key = key.clone();
+            let out_key = key.clone();
+            base.tab_index(0)
+                .focus_visible(move |s| s.border_color(p.accent))
+                .on_click(on_click)
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _: &MouseDownEvent, _, cx| this.hold(down_key.clone(), cx)))
+                .on_mouse_up(MouseButton::Left, cx.listener(move |this, _: &MouseUpEvent, _, cx| this.let_go(&up_key, cx)))
+                .on_mouse_up_out(MouseButton::Left, cx.listener(move |this, _: &MouseUpEvent, _, cx| this.let_go(&out_key, cx)))
+        } else {
+            base.opacity(0.45)
+        };
+        press_fx(base.child(label.to_string()), &key, down, z)
+    }
+
+    /// The big action on the action bar: what the window will do, and how to do it from the
+    /// keyboard. While it works the label stays on the accent and a band of light runs across
+    /// the face; a press then cancels the batch. The press sinks and settles like every other
+    /// control, and a hover lifts the accent a touch.
+    #[allow(clippy::too_many_arguments)]
+    fn go_button(
+        &self,
+        label: &str,
+        hint: &str,
+        enabled: bool,
+        busy: bool,
+        z: f32,
+        p: Palette,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> AnyElement {
+        let key: SharedString = "rc-go".into();
+        let down = self.is_down(&key);
+        let quiet = !enabled;
+        let base = h_flex()
+            .id(ElementId::Name("rc-go".into()))
+            .relative()
+            .overflow_hidden()
+            .h(px(layout::GO_H * z))
+            .px(px(15.0 * z))
+            .items_center()
+            .gap(px(8.0 * z))
+            .rounded(px(9.0))
+            .bg(p.accent)
+            .text_color(p.accent_text)
+            .text_size(px(13.0 * z))
+            .font_weight(FontWeight::SEMIBOLD)
+            .whitespace_nowrap()
+            .when(!quiet && !busy, move |d| d.hover(move |s| s.bg(p.accent_hot())))
+            .child(
+                div()
+                    .with_animation(
+                        ElementId::Name(format!("rc-go-face-{label}").into()),
+                        Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
+                        move |el, t| el.opacity(t).mt(px(1.5 * (1.0 - t))),
+                    )
+                    .child(label.to_string()),
+            )
+            .when(busy, |d| {
+                let ink = p.accent_text;
+                let clear = Hsla { a: 0.0, ..ink };
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(0.0))
+                        .h_full()
+                        .w(relative(0.45))
+                        .bg(linear_gradient(90., linear_color_stop(clear, 0.0), linear_color_stop(Hsla { a: 0.42, ..ink }, 1.0)))
+                        .with_animation(
+                            ElementId::Name("rc-go-sheen".into()),
+                            Animation::new(Duration::from_millis(950)).repeat(),
+                            move |el, d| el.ml(relative(d * 1.45 - 0.45)),
+                        ),
+                )
+            })
+            .when(!hint.is_empty(), |d| {
+                d.child(
+                    div()
+                        .px(px(5.0 * z))
+                        .py(px(1.0 * z))
+                        .rounded(px(4.0))
+                        .bg(rgba(0x00000038))
+                        .text_size(px(9.5 * z))
+                        .font_weight(FontWeight::NORMAL)
+                        .child(hint.to_string()),
+                )
+            });
+        let base = if enabled || busy {
+            let down_key = key.clone();
+            let up_key = key.clone();
+            let out_key = key.clone();
+            base.cursor_pointer()
+                .tab_index(0)
+                .focus_visible(move |s| s.border_1().border_color(p.text))
+                .on_click(on_click)
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _: &MouseDownEvent, _, cx| this.hold(down_key.clone(), cx)))
+                .on_mouse_up(MouseButton::Left, cx.listener(move |this, _: &MouseUpEvent, _, cx| this.let_go(&up_key, cx)))
+                .on_mouse_up_out(MouseButton::Left, cx.listener(move |this, _: &MouseUpEvent, _, cx| this.let_go(&out_key, cx)))
+        } else {
+            base.opacity(0.4)
+        };
+        press_fx(base, &key, down, z)
+    }
+
+    /// A small pill: one format the picked file can become, or one choice of an option. An
+    /// unpicked pill brightens a step under the pointer; every pill sinks while pressed.
+    #[allow(clippy::too_many_arguments)]
+    fn chip(
+        &self,
+        id: String,
+        label: &str,
+        picked: bool,
+        enabled: bool,
+        z: f32,
+        p: Palette,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> AnyElement {
+        let key: SharedString = id.clone().into();
+        let down = self.is_down(&key);
+        let base = div()
+            .id(ElementId::Name(id.into()))
+            .h(px(layout::CHIP_H * z))
+            .px(px(10.0 * z))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(7.0))
+            .border_1()
+            .border_color(if picked { p.accent } else { p.border_strong })
+            .bg(if picked { p.selection } else { p.hover })
+            .text_size(px(12.0 * z))
+            .text_color(p.text)
+            .whitespace_nowrap()
+            .tab_index(0)
+            .focus_visible(move |s| s.border_color(p.accent))
+            .cursor_pointer()
+            .when(!picked && enabled, move |d| d.hover(move |s| s.bg(p.pressed)));
+        let base = if enabled {
+            let down_key = key.clone();
+            let up_key = key.clone();
+            let out_key = key.clone();
+            base.on_click(on_click)
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _: &MouseDownEvent, _, cx| this.hold(down_key.clone(), cx)))
+                .on_mouse_up(MouseButton::Left, cx.listener(move |this, _: &MouseUpEvent, _, cx| this.let_go(&up_key, cx)))
+                .on_mouse_up_out(MouseButton::Left, cx.listener(move |this, _: &MouseUpEvent, _, cx| this.let_go(&out_key, cx)))
+        } else {
+            base.opacity(0.45)
+        };
+        press_fx(base.child(label.to_string()), &key, down, z)
+    }
+
     /// The presets kept for the picked file's family as a chip row, with Save last. The family
     /// the options do nothing for gets no row.
     fn preset_row(&self, family: Family, z: f32, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1644,13 +1762,13 @@ impl Converter {
         let mut chips: Vec<AnyElement> = Vec::new();
         for pre in self.settings.presets.iter().filter(|x| x.family == fam) {
             let apply = pre.clone();
-            chips.push(chip(format!("rc-preset-{}", pre.name), &pre.name, false, !self.busy, z, p, cx.listener(move |this, _: &ClickEvent, _, cx| {
+            chips.push(self.chip(format!("rc-preset-{}", pre.name), &pre.name, false, !self.busy, z, p, cx, cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.apply_preset(&apply, cx);
             })));
         }
         let save_label = format!("Save {}", fam.to_lowercase());
         let fam_for_save = fam.clone();
-        chips.push(chip("rc-preset-save".to_string(), &save_label, false, !self.busy, z, p, cx.listener(move |this, _: &ClickEvent, _, cx| {
+        chips.push(self.chip("rc-preset-save".to_string(), &save_label, false, !self.busy, z, p, cx, cx.listener(move |this, _: &ClickEvent, _, cx| {
             this.save_preset(&fam_for_save, cx);
         })));
         Some(option_group("Presets", chips, z, p))
@@ -1733,7 +1851,7 @@ impl Converter {
             let chips = [75u8, 85, 90, 95, 100]
                 .iter()
                 .map(|&q| {
-                    chip(format!("rc-quality-{q}"), &q.to_string(), current == q, !self.busy, z, p, cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    self.chip(format!("rc-quality-{q}"), &q.to_string(), current == q, !self.busy, z, p, cx, cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.options.picture.quality = q;
                         this.keep_choice(cx);
                     }))
@@ -1745,7 +1863,7 @@ impl Converter {
             let chips = sizes
                 .iter()
                 .map(|&(side, label)| {
-                    chip(format!("rc-side-{}", side.unwrap_or(0)), label, current == side, !self.busy, z, p, cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    self.chip(format!("rc-side-{}", side.unwrap_or(0)), label, current == side, !self.busy, z, p, cx, cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.options.picture.max_side = side;
                         this.keep_choice(cx);
                     }))
@@ -1761,7 +1879,7 @@ impl Converter {
             let chips = modes
                 .iter()
                 .map(|&(mode, id, label)| {
-                    chip(id.to_string(), label, current == mode, !self.busy, z, p, cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    self.chip(id.to_string(), label, current == mode, !self.busy, z, p, cx, cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.options.picture.metadata = mode;
                         this.keep_choice(cx);
                     }))
@@ -1775,7 +1893,7 @@ impl Converter {
             let chips = pages
                 .iter()
                 .map(|&(all, id, label)| {
-                    chip(id.to_string(), label, current == all, !self.busy, z, p, cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    self.chip(id.to_string(), label, current == all, !self.busy, z, p, cx, cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.options.pdf.all_pages = all;
                         this.keep_choice(cx);
                     }))
@@ -1788,7 +1906,7 @@ impl Converter {
             let chips = [128u32, 192, 256, 320]
                 .iter()
                 .map(|&kbps| {
-                    chip(format!("rc-bitrate-{kbps}"), &format!("{kbps} kbps"), current == kbps, !self.busy, z, p, cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    self.chip(format!("rc-bitrate-{kbps}"), &format!("{kbps} kbps"), current == kbps, !self.busy, z, p, cx, cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.options.audio.bitrate_kbps = kbps;
                         this.keep_choice(cx);
                     }))
@@ -1803,7 +1921,7 @@ impl Converter {
                 .iter()
                 .enumerate()
                 .map(|(i, &(q, label))| {
-                    chip(format!("rc-vquality-{i}"), label, current == q, !self.busy, z, p, cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    self.chip(format!("rc-vquality-{i}"), label, current == q, !self.busy, z, p, cx, cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.options.video.quality = q;
                         this.keep_choice(cx);
                     }))
@@ -1815,7 +1933,7 @@ impl Converter {
             let chips = sides
                 .iter()
                 .map(|&(side, label)| {
-                    chip(format!("rc-vside-{}", side.unwrap_or(0)), label, current == side, !self.busy, z, p, cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    self.chip(format!("rc-vside-{}", side.unwrap_or(0)), label, current == side, !self.busy, z, p, cx, cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.options.video.short_side = side;
                         this.keep_choice(cx);
                     }))
@@ -1828,7 +1946,7 @@ impl Converter {
             let chips = [(false, "Comma"), (true, "Semicolon")]
                 .iter()
                 .map(|&(semi, label)| {
-                    chip(format!("rc-csv-{semi}"), label, semicolon == semi, !self.busy, z, p, cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    self.chip(format!("rc-csv-{semi}"), label, semicolon == semi, !self.busy, z, p, cx, cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.options.table.semicolon = semi;
                         this.keep_choice(cx);
                     }))
@@ -1839,7 +1957,7 @@ impl Converter {
             let chips = [(false, "Indented"), (true, "One line")]
                 .iter()
                 .map(|&(one, label)| {
-                    chip(format!("rc-json-{one}"), label, compact == one, !self.busy, z, p, cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    self.chip(format!("rc-json-{one}"), label, compact == one, !self.busy, z, p, cx, cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.options.table.compact_json = one;
                         this.keep_choice(cx);
                     }))
@@ -1858,6 +1976,8 @@ impl Converter {
         let folder = file.parent().map(|d| d.display().to_string()).unwrap_or_default();
         let active = self.selected == Some(i) && !is_leaving;
         let on_click = cx.listener(move |this, _: &ClickEvent, _, cx| this.select(i, cx));
+        // the press picks the row the moment it goes down, the way a selection answers a hand
+        let on_press = cx.listener(move |this, _: &MouseDownEvent, _, cx| this.select(i, cx));
         // where this file stands in the queue: its jobs, how far they got and how it ended
         let mine: Vec<&Job> = self.queue.iter().filter(|j| j.file == file).collect();
         let failed = mine.iter().any(|j| matches!(j.state, JobState::Failed(_)));
@@ -1915,10 +2035,12 @@ impl Converter {
             .border_1()
             .border_color(if active { p.selection_border } else { Hsla { a: 0.0, ..p.border } })
             .bg(if active { p.selection } else { Hsla { a: 0.0, ..p.hover } })
+            .when(!active, move |d| d.hover(move |s| s.bg(p.hover)))
             .cursor_pointer()
             .tab_index(0)
             .focus_visible(move |s| s.border_color(p.accent))
             .on_click(on_click)
+            .on_mouse_down(MouseButton::Left, on_press)
             .child(thumb)
             .child(
                 v_flex()
@@ -1943,6 +2065,7 @@ impl Converter {
                         .tab_index(0)
                         .focus_visible(move |s| s.border_1().border_color(p.accent))
                         .hover(move |s| s.bg(p.hover))
+                        .active(move |s| s.bg(p.pressed))
                         .on_click(on_retry)
                         .child("Retry")
                         .into_any_element(),
@@ -1978,6 +2101,7 @@ impl Converter {
                         .tab_index(0)
                         .focus_visible(move |s| s.border_color(p.accent))
                         .hover(move |s| s.bg(p.hover).text_color(p.danger))
+                        .active(move |s| s.bg(p.pressed).text_color(p.danger))
                         .on_click(on_remove)
                         .child("×")
                         .into_any_element(),
@@ -2065,10 +2189,11 @@ impl Converter {
                             .tab_index(0)
                             .focus_visible(move |s| s.border_color(p.accent))
                             .hover(move |s| s.bg(p.hover).text_color(p.text))
+                            .active(move |s| s.bg(p.pressed).text_color(p.text))
                             .on_click(on_clear)
                             .child("Clear"),
                     )
-                    .child(button("rc-add", "+ Add", true, !self.busy, z, p, on_add)),
+                    .child(self.button("rc-add", "+ Add", true, !self.busy, z, p, cx, on_add)),
             )
             .child(v_flex().id("rc-files").flex_1().min_h(px(0.0)).gap(px(2.0 * z)).overflow_y_scroll().children(rows));
 
@@ -2162,6 +2287,8 @@ impl Converter {
                             .cursor_pointer()
                             .tab_index(0)
                             .focus_visible(move |s| s.border_color(p.accent))
+                            .hover(move |s| s.bg(p.hover))
+                            .active(move |s| s.bg(p.pressed))
                             .on_click(on_open)
                             .child("Open folder"),
                     )
@@ -2187,7 +2314,7 @@ impl Converter {
             .with_animation(
                 ElementId::Name(key.into()),
                 Animation::new(Duration::from_millis(layout::FADE_MS + 20)).with_easing(ease_out_quint()),
-                move |el, t| el.opacity(t),
+                move |el, t| el.opacity(t).mt(px(3.0 * (1.0 - t))),
             )
             .child(inner);
         div()
@@ -2245,7 +2372,7 @@ impl Converter {
             .when_some(self.icon.clone(), |d, icon| d.child(img(icon).size(px(layout::ICON_PX * z))))
             .child(div().text_size(px(14.0 * z)).text_color(p.text).child("Drop files here"))
             .child(div().text_size(px(11.5 * z)).text_color(p.text_secondary).child("or pick them from the computer"))
-            .child(div().mt(px(4.0 * z)).child(button("rc-add-empty", "+ Add files", true, !self.busy, z, p, on_add)))
+            .child(div().mt(px(4.0 * z)).child(self.button("rc-add-empty", "+ Add files", true, !self.busy, z, p, cx, on_add)))
             .into_any_element()
     }
 
@@ -2278,21 +2405,22 @@ impl Converter {
             .gap(px(4.0 * z))
             .items_center()
             .child(div().text_size(px(10.5 * z)).text_color(p.text_secondary).child("Save"))
-            .child(chip("rc-place-beside".to_string(), "Beside the file", beside_on, !self.busy, z, p, on_beside))
-            .child(chip("rc-place-folder".to_string(), "A folder", !beside_on, !self.busy, z, p, on_folder));
+            .child(self.chip("rc-place-beside".to_string(), "Beside the file", beside_on, !self.busy, z, p, cx, on_beside))
+            .child(self.chip("rc-place-folder".to_string(), "A folder", !beside_on, !self.busy, z, p, cx, on_folder));
         // (the folders used last, one click away instead of a trip through the browse dialog)
         for (i, dir) in self.settings.recent.iter().enumerate() {
             if self.place == Place::Folder(dir.clone()) {
                 continue;
             }
             let pick = dir.clone();
-            save = save.child(chip(
+            save = save.child(self.chip(
                 format!("rc-recent-{i}"),
                 &folder_label(dir),
                 false,
                 !self.busy,
                 z,
                 p,
+                cx,
                 cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.place = Place::Folder(pick.clone());
                     this.save_settings();
@@ -2308,7 +2436,7 @@ impl Converter {
         for (i, (mode, label)) in [(Overwrite::KeepBoth, "Keep both"), (Overwrite::Replace, "Replace"), (Overwrite::Recycle, "Recycle bin")].into_iter().enumerate() {
             let on = self.overwrite == mode;
             let mode_copy = mode;
-            over_chips.push(chip(format!("rc-over-{i}"), label, on, !self.busy, z, p, cx.listener(move |this, _: &ClickEvent, _, cx| {
+            over_chips.push(self.chip(format!("rc-over-{i}"), label, on, !self.busy, z, p, cx, cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.overwrite = mode_copy;
                 this.save_settings();
                 cx.notify();
@@ -2351,7 +2479,7 @@ impl Converter {
             .map(|(i, target)| {
                 let target = *target;
                 let is_on = chosen.contains(&target);
-                chip(format!("rc-chip-{i}"), target.label(), is_on, !self.busy, z, p, cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_target(target, cx)))
+                self.chip(format!("rc-chip-{i}"), target.label(), is_on, !self.busy, z, p, cx, cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_target(target, cx)))
             })
             .collect();
 
@@ -2444,32 +2572,34 @@ impl Converter {
             .border_color(p.border)
             .child(div().text_size(px(11.5 * z)).text_color(p.text_secondary).whitespace_nowrap().overflow_hidden().text_ellipsis().child(summary))
             .child(div().flex_1())
-            .child(chip(
+            .child(self.chip(
                 "rc-keys".to_string(),
                 "Keys",
                 self.keys_sheet,
                 !self.busy,
                 z,
                 p,
+                cx,
                 cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.keys_sheet = !this.keys_sheet;
                     this.panel = false;
                     cx.notify();
                 }),
             ))
-            .child(chip(
+            .child(self.chip(
                 "rc-settings".to_string(),
                 "Settings",
                 self.panel,
                 !self.busy,
                 z,
                 p,
+                cx,
                 cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.panel = !this.panel;
                     cx.notify();
                 }),
             ))
-            .child(go_button(&go_label, go_hint, can_go, self.busy, z, p, on_go));
+            .child(self.go_button(&go_label, go_hint, can_go, self.busy, z, p, cx, on_go));
 
         let body = v_flex()
             .w_full()
@@ -2537,8 +2667,8 @@ impl Converter {
                     .gap(px(4.0 * z))
                     .items_center()
                     .child(div().text_size(px(10.5 * z)).text_color(p.text_secondary).child("Watch folder"))
-                    .child(chip("rc-watch-off".to_string(), "Off", !watch_on, !self.busy, z, p, on_watch_off))
-                    .child(chip("rc-watch-folder".to_string(), "A folder", watch_on, !self.busy, z, p, on_watch_folder)),
+                    .child(self.chip("rc-watch-off".to_string(), "Off", !watch_on, !self.busy, z, p, cx, on_watch_off))
+                    .child(self.chip("rc-watch-folder".to_string(), "A folder", watch_on, !self.busy, z, p, cx, on_watch_folder)),
             )
             .when_some(watch_path, |d, path| {
                 d.child(div().w_full().text_size(px(10.5 * z)).text_color(p.text).whitespace_nowrap().overflow_hidden().text_ellipsis().child(path))
@@ -2553,7 +2683,7 @@ impl Converter {
                 .map(|pre| {
                     let name = pre.name.clone();
                     let label = format!("{} x", pre.name);
-                    chip(format!("rc-unpreset-{}", pre.name), &label, false, true, z, p, cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    self.chip(format!("rc-unpreset-{}", pre.name), &label, false, true, z, p, cx, cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.settings.presets.retain(|x| x.name != name);
                         this.settings.save();
                         cx.notify();
@@ -2582,7 +2712,7 @@ impl Converter {
                             "black"
                         }),
                     };
-                    chip(format!("rc-theme-{id}"), label, on, true, z, p, cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    self.chip(format!("rc-theme-{id}"), label, on, true, z, p, cx, cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.set_theme(choice, window, cx);
                     }))
                 })
@@ -2609,8 +2739,8 @@ impl Converter {
                     .gap(px(4.0 * z))
                     .items_center()
                     .child(div().text_size(px(10.5 * z)).text_color(p.text_secondary).child("Notifications"))
-                    .child(chip("rc-notify-off".to_string(), "Off", !notify_on, true, z, p, on_notify_off))
-                    .child(chip("rc-notify-on".to_string(), "On", notify_on, true, z, p, on_notify_on)),
+                    .child(self.chip("rc-notify-off".to_string(), "Off", !notify_on, true, z, p, cx, on_notify_off))
+                    .child(self.chip("rc-notify-on".to_string(), "On", notify_on, true, z, p, cx, on_notify_on)),
             )
             .child(div().w_full().text_size(px(10.5 * z)).text_color(p.text_secondary).child("A desktop notification when a batch that took a while ends."));
 
@@ -2631,7 +2761,7 @@ impl Converter {
                     .gap(px(8.0 * z))
                     .child(div().text_size(px(15.0 * z)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("Settings"))
                     .child(div().flex_1())
-                    .child(chip("rc-panel-close".to_string(), "Done", false, true, z, p, close_chip)),
+                    .child(self.chip("rc-panel-close".to_string(), "Done", false, true, z, p, cx, close_chip)),
             )
             .child(self.where_row(z, p, cx))
             .child(theme_row)
@@ -2651,7 +2781,16 @@ impl Converter {
             .items_center()
             .justify_center()
             .on_click(close_back)
-            .child(card)
+            .child(card.with_animation(
+                ElementId::Name("rc-panel-card-in".into()),
+                Animation::new(Duration::from_millis(layout::SHEET_MS)).with_easing(ease_out_quint()),
+                move |el, t| el.opacity(t).mt(px(6.0 * (1.0 - t))),
+            ))
+            .with_animation(
+                ElementId::Name("rc-panel-in".into()),
+                Animation::new(Duration::from_millis(layout::FADE_MS)).with_easing(ease_out_quint()),
+                move |el, t| el.opacity(t),
+            )
             .into_any_element()
     }
 
@@ -2702,7 +2841,7 @@ impl Converter {
                     .gap(px(8.0 * z))
                     .child(div().text_size(px(15.0 * z)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("Keys"))
                     .child(div().flex_1())
-                    .child(chip("rc-keys-close".to_string(), "Done", false, true, z, p, close_done)),
+                    .child(self.chip("rc-keys-close".to_string(), "Done", false, true, z, p, cx, close_done)),
             )
             .children(rows);
         div()
@@ -2717,7 +2856,16 @@ impl Converter {
             .items_center()
             .justify_center()
             .on_click(close_back)
-            .child(card)
+            .child(card.with_animation(
+                ElementId::Name("rc-keys-card-in".into()),
+                Animation::new(Duration::from_millis(layout::SHEET_MS)).with_easing(ease_out_quint()),
+                move |el, t| el.opacity(t).mt(px(6.0 * (1.0 - t))),
+            ))
+            .with_animation(
+                ElementId::Name("rc-keys-in".into()),
+                Animation::new(Duration::from_millis(layout::FADE_MS)).with_easing(ease_out_quint()),
+                move |el, t| el.opacity(t),
+            )
             .into_any_element()
     }
 }
@@ -2854,6 +3002,13 @@ impl Render for Converter {
                     .bg(p.window_bg)
                     .text_color(p.text)
                     .track_focus(&self.focus)
+                    // any fresh click lets go of a press the last one left behind (the button
+                    // still under the pointer sets its own again on the run down)
+                    .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                        if this.pressed.take().is_some() {
+                            cx.notify();
+                        }
+                    }))
                     .on_drag_move::<ExternalPaths>(cx.listener(|this, ev: &DragMoveEvent<ExternalPaths>, _window, cx| {
                         let hot = ev.bounds.contains(&ev.event.position);
                         this.note_drag(hot, cx);
@@ -2884,6 +3039,14 @@ impl Render for Converter {
 mod tests {
     // (not `super::*`: the window's glob brings gpui's own `test` macro along with it)
     use super::PreviewPick;
+
+    #[test]
+    fn a_hovered_primary_control_lifts_on_a_dark_ground_and_deepens_on_a_light_one() {
+        let dark = crate::palette::Palette::dark();
+        let light = crate::palette::Palette::light();
+        assert!(dark.accent_hot().l > dark.accent.l, "a dark ground lifts the accent on hover");
+        assert!(light.accent_hot().l < light.accent.l, "a light ground deepens the accent on hover");
+    }
 
     #[test]
     fn a_preview_decode_lands_only_for_the_pick_it_was_started_on() {
