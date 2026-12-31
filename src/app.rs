@@ -456,6 +456,24 @@ fn picture_image(path: &Path, max_side: u32) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
 }
 
+/// The counter that keeps a slow preview decode from painting over a newer pick: each pick
+/// takes the next number, and a decode lands only while its number is still the current one.
+#[derive(Default)]
+struct PreviewPick {
+    seq: u32,
+}
+
+impl PreviewPick {
+    fn pick(&mut self) -> u32 {
+        self.seq = self.seq.wrapping_add(1);
+        self.seq
+    }
+
+    fn still(&self, seq: u32) -> bool {
+        seq == self.seq
+    }
+}
+
 /// The app's own icon for the empty state, from the PNG that is compiled into the exe.
 fn app_icon() -> Option<Arc<RenderImage>> {
     static BYTES: &[u8] = include_bytes!("../assets/rustyconverter-256.png");
@@ -724,6 +742,8 @@ pub struct Converter {
     error: Option<String>,
     /// The big preview of the selected picture, decoded once per pick.
     preview: Option<(PathBuf, Arc<RenderImage>)>,
+    /// Which pick the preview decode in flight belongs to.
+    preview_seq: PreviewPick,
     /// Small thumbnails for the list rows, by path.
     thumbs: HashMap<PathBuf, Arc<RenderImage>>,
     /// The app icon drawn on the empty card.
@@ -784,15 +804,6 @@ impl Converter {
             None => Place::Beside,
         };
         let overwrite = settings.overwrite;
-        let preview = selected
-            .and_then(|i| files.get(i))
-            .and_then(|f| picture_image(f, 760).map(|img| (f.clone(), img)));
-        let mut thumbs = HashMap::new();
-        for f in &files {
-            if let Some(t) = picture_image(f, 128) {
-                thumbs.insert(f.clone(), t);
-            }
-        }
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let this = Converter {
@@ -827,8 +838,9 @@ impl Converter {
             busy: false,
             results: Vec::new(),
             error: None,
-            preview,
-            thumbs,
+            preview: None,
+            preview_seq: PreviewPick::default(),
+            thumbs: HashMap::new(),
             icon: app_icon(),
             leaving: None,
             drag_hot: false,
@@ -842,6 +854,8 @@ impl Converter {
         };
         let mut this = this;
         this.apply_defaults();
+        this.reload_preview(cx);
+        this.load_thumbs(cx);
         // look.json is followed while the window is open; the file is small and this costs nothing
         cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_millis(1200)).await;
@@ -1076,15 +1090,12 @@ impl Converter {
         self.roots.extend(got.roots);
         for path in got.files {
             if !self.files.contains(&path) {
-                if let Some(t) = picture_image(&path, 128) {
-                    self.thumbs.insert(path.clone(), t);
-                }
                 self.files.push(path);
             }
         }
         if self.selected.is_none() && !self.files.is_empty() {
             self.selected = Some(0);
-            self.reload_preview();
+            self.reload_preview(cx);
             self.apply_defaults();
         }
         self.results.clear();
@@ -1095,6 +1106,7 @@ impl Converter {
         }
         self.view_seq = self.view_seq.wrapping_add(1);
         self.save_session();
+        self.load_thumbs(cx);
         if self.files.len() > before {
             // the drop landed: a ring of accent washes out over the window while the new rows
             // slide in and flash
@@ -1133,21 +1145,62 @@ impl Converter {
             self.note = None;
         }
         self.view_seq = self.view_seq.wrapping_add(1);
-        self.reload_preview();
+        self.reload_preview(cx);
         self.apply_defaults();
         self.save_session();
         cx.notify();
     }
 
-    fn reload_preview(&mut self) {
+    /// Starts decoding the selected picture off the UI thread, so picking a row shows at once:
+    /// the preview card keeps its big glyph tile until the picture lands. A decode that lands
+    /// after another row was picked is dropped.
+    fn reload_preview(&mut self, cx: &mut Context<Self>) {
         let file = self.selected.and_then(|i| self.files.get(i)).cloned();
-        self.preview = file.and_then(|f| {
-            if self.preview.as_ref().is_some_and(|(p, _)| *p == f) {
-                self.preview.clone()
-            } else {
-                picture_image(&f, 760).map(|img| (f.clone(), img))
-            }
-        });
+        if file.as_ref().is_some_and(|f| self.preview.as_ref().is_some_and(|(p, _)| p == f)) {
+            return;
+        }
+        let seq = self.preview_seq.pick();
+        self.preview = None;
+        let Some(path) = file else { return };
+        cx.spawn(async move |this, cx| {
+            let want = path.clone();
+            let img = cx.background_executor().spawn(async move { picture_image(&want, 760) }).await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.preview_seq.still(seq) {
+                    return;
+                }
+                if let Some(img) = img {
+                    this.preview = Some((path, img));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Starts decoding the list rows' thumbnails off the UI thread; a row keeps its tinted
+    /// glyph tile until its picture lands.
+    fn load_thumbs(&mut self, cx: &mut Context<Self>) {
+        let missing: Vec<PathBuf> = self
+            .files
+            .iter()
+            .filter(|f| !self.thumbs.contains_key(*f) && rc_core::family_of(f) == Some(Family::Pictures))
+            .cloned()
+            .collect();
+        for path in missing {
+            cx.spawn(async move |this, cx| {
+                let want = path.clone();
+                let img = cx.background_executor().spawn(async move { picture_image(&want, 128) }).await;
+                let Some(img) = img else { return };
+                let _ = this.update(cx, |this, cx| {
+                    if this.files.iter().any(|f| f == &path) {
+                        this.thumbs.insert(path, img);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     /// Takes a file out of the list: its row folds away first, then the entry goes.
@@ -1170,7 +1223,7 @@ impl Converter {
         self.note = None;
         self.leaving = Some(path.clone());
         self.view_seq = self.view_seq.wrapping_add(1);
-        self.reload_preview();
+        self.reload_preview(cx);
         self.apply_defaults();
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -1185,7 +1238,7 @@ impl Converter {
                 if this.leaving.as_ref() == Some(&path) {
                     this.leaving = None;
                 }
-                this.reload_preview();
+                this.reload_preview(cx);
                 this.view_seq = this.view_seq.wrapping_add(1);
                 this.save_session();
                 cx.notify();
@@ -1200,6 +1253,7 @@ impl Converter {
         self.last_out = None;
         self.selected = None;
         self.picked.clear();
+        self.preview_seq.pick();
         self.preview = None;
         self.leaving = None;
         self.results.clear();
@@ -2792,5 +2846,21 @@ impl Render for Converter {
             .children(land_overlay)
             .children(settings_overlay)
             .children(keys_overlay)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // (not `super::*`: the window's glob brings gpui's own `test` macro along with it)
+    use super::PreviewPick;
+
+    #[test]
+    fn a_preview_decode_lands_only_for_the_pick_it_was_started_on() {
+        let mut picks = PreviewPick::default();
+        let first = picks.pick();
+        let second = picks.pick();
+        assert!(!picks.still(first), "a decode for an older row is dropped once another row is picked");
+        assert!(picks.still(second));
+        assert_eq!(picks.pick(), 3);
     }
 }
