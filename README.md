@@ -70,7 +70,8 @@ says so on the same line.
 Results go beside the source by default. The Save row can point them at one folder instead, picked
 with Windows' own browse dialog: the folder you dropped is mirrored under it, so dropping `photos`
 with `photos/2023/a.png` inside writes `out/2023/a.jpg`, and a file dropped by itself lands
-straight in the folder.
+straight in the folder. The three folders used last stay as chips on that row, so going back to
+one takes a click.
 
 The If it is there row says what happens when the result's name is taken: Keep both is the
 default and gives the new file ` (2)`; Replace deletes the old file first; Recycle bin sends the

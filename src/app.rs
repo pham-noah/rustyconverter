@@ -680,6 +680,12 @@ fn option_group(caption: &str, chips: Vec<AnyElement>, z: f32, p: Palette) -> An
         .into_any_element()
 }
 
+/// The label a kept output folder's chip shows: the folder's own name, or the whole path when
+/// it has none (a drive's root).
+fn folder_label(dir: &Path) -> String {
+    dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.display().to_string())
+}
+
 /// Opens Explorer with the file picked (its folder if it is already gone).
 fn reveal(path: &Path) {
     let arg = format!("/select,{}", path.display());
@@ -798,7 +804,11 @@ impl Converter {
         }
         let selected = recall.and_then(|sel| files.iter().position(|f| *f == sel)).or_else(|| (!files.is_empty()).then_some(0));
         // where results go and what happens to a file already there come from settings.json
-        let settings = settings::load();
+        let mut settings = settings::load();
+        // (the folder an older settings file kept joins the recent list at its front)
+        if let Some(dir) = settings.out.clone() {
+            settings.remember_out(&dir);
+        }
         let place = match &settings.out {
             Some(dir) => Place::Folder(dir.clone()),
             None => Place::Beside,
@@ -2252,7 +2262,8 @@ impl Converter {
         });
         let on_folder = cx.listener(|this, _: &ClickEvent, _, cx| {
             if let Some(dir) = place::pick_folder() {
-                this.place = Place::Folder(dir);
+                this.place = Place::Folder(dir.clone());
+                this.settings.remember_out(&dir);
                 this.save_settings();
                 cx.notify();
             }
@@ -2261,17 +2272,37 @@ impl Converter {
             Place::Folder(dir) => Some(dir.display().to_string()),
             Place::Beside => None,
         };
-        let save = h_flex()
+        let mut save = h_flex()
             .w_full()
             .min_w(px(0.0))
             .gap(px(4.0 * z))
             .items_center()
             .child(div().text_size(px(10.5 * z)).text_color(p.text_secondary).child("Save"))
             .child(chip("rc-place-beside".to_string(), "Beside the file", beside_on, !self.busy, z, p, on_beside))
-            .child(chip("rc-place-folder".to_string(), "A folder", !beside_on, !self.busy, z, p, on_folder))
-            .when_some(folder_path, |d, path| {
-                d.child(div().flex_1().min_w(px(0.0)).text_size(px(10.5 * z)).text_color(p.text).whitespace_nowrap().overflow_hidden().text_ellipsis().child(path))
-            });
+            .child(chip("rc-place-folder".to_string(), "A folder", !beside_on, !self.busy, z, p, on_folder));
+        // (the folders used last, one click away instead of a trip through the browse dialog)
+        for (i, dir) in self.settings.recent.iter().enumerate() {
+            if self.place == Place::Folder(dir.clone()) {
+                continue;
+            }
+            let pick = dir.clone();
+            save = save.child(chip(
+                format!("rc-recent-{i}"),
+                &folder_label(dir),
+                false,
+                !self.busy,
+                z,
+                p,
+                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.place = Place::Folder(pick.clone());
+                    this.save_settings();
+                    cx.notify();
+                }),
+            ));
+        }
+        let save = save.when_some(folder_path, |d, path| {
+            d.child(div().flex_1().min_w(px(0.0)).text_size(px(10.5 * z)).text_color(p.text).whitespace_nowrap().overflow_hidden().text_ellipsis().child(path))
+        });
 
         let mut over_chips = Vec::new();
         for (i, (mode, label)) in [(Overwrite::KeepBoth, "Keep both"), (Overwrite::Replace, "Replace"), (Overwrite::Recycle, "Recycle bin")].into_iter().enumerate() {

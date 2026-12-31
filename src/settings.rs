@@ -2,9 +2,12 @@
 //! already at the result's name, which folder is watched, and whether a long batch ends with a
 //! notification. A missing or unreadable file is a first run with the plain defaults.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::place::Overwrite;
+
+/// How many output folders the Save row keeps at hand.
+pub const RECENT_OUT: usize = 3;
 
 /// A named set of options the user kept, for one family: the chips in Settings save it and the
 /// options row beside a file puts it back.
@@ -43,6 +46,8 @@ pub struct Settings {
     pub theme: Option<String>,
     /// Named option sets per family, saved from Settings and put back from the options row.
     pub presets: Vec<Preset>,
+    /// The output folders used last, most recent first. The Save row offers them as chips.
+    pub recent: Vec<PathBuf>,
 }
 
 impl Default for Settings {
@@ -54,6 +59,7 @@ impl Default for Settings {
             notify: false,
             theme: None,
             presets: Vec::new(),
+            recent: Vec::new(),
         }
     }
 }
@@ -81,6 +87,13 @@ impl Settings {
             let _ = std::fs::write(p, text);
         }
     }
+
+    /// Puts `dir` at the front of the recent output folders, once each, keeping the last few.
+    pub fn remember_out(&mut self, dir: &Path) {
+        self.recent.retain(|d| d != dir);
+        self.recent.insert(0, dir.to_path_buf());
+        self.recent.truncate(RECENT_OUT);
+    }
 }
 
 #[cfg(test)]
@@ -106,6 +119,7 @@ mod tests {
                 metadata: Some("noplace".into()),
                 all_pages: None,
             }],
+            recent: vec![PathBuf::from(r"C:\out")],
         };
         let text = serde_json::to_string(&s).unwrap();
         let back: Settings = serde_json::from_str(&text).unwrap();
@@ -118,5 +132,20 @@ mod tests {
         assert_eq!(old.overwrite, Overwrite::KeepBoth);
         assert_eq!(old.watch, None);
         assert_eq!(Settings::default().overwrite, Overwrite::KeepBoth);
+    }
+
+    #[test]
+    fn the_recent_output_folders_keep_the_newest_three_once_each() {
+        let dir = |name: &str| PathBuf::from(r"C:\out").join(name);
+        let mut s = Settings::default();
+        for name in ["a", "b", "c", "b", "d"] {
+            s.remember_out(&dir(name));
+        }
+        assert_eq!(s.recent, vec![dir("d"), dir("b"), dir("c")], "a repeat use moves a folder to the front and the oldest drops off");
+        let text = serde_json::to_string(&s).unwrap();
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.recent, s.recent);
+        let old: Settings = serde_json::from_str(r#"{"out":"C:\\out"}"#).unwrap();
+        assert!(old.recent.is_empty(), "a settings file from before the list existed has none");
     }
 }
